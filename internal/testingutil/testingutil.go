@@ -5,6 +5,7 @@ import (
 	"io"
 	"math/rand"
 	"testing"
+	"time"
 
 	"github.com/superfly/ltx"
 )
@@ -50,6 +51,13 @@ func (b *StatefulBlob) Clone() *StatefulBlob {
 // Returns a reader of LTX data with the changes.
 func (b *StatefulBlob) Extend(tb testing.TB, n int64) io.Reader {
 	tb.Helper()
+	return b.ExtendWithTimestamp(tb, n, time.UnixMilli(0))
+}
+
+// ExtendWithTimestamp is Extend with an explicit LTX header timestamp (UTC, ms
+// precision).
+func (b *StatefulBlob) ExtendWithTimestamp(tb testing.TB, n int64, ts time.Time) io.Reader {
+	tb.Helper()
 	if n%int64(b.pageSize) != 0 {
 		tb.Fatalf("size must be a multiple of page size")
 	} else if n <= int64(len(b.data)) {
@@ -67,7 +75,7 @@ func (b *StatefulBlob) Extend(tb testing.TB, n int64) io.Reader {
 		Commit:           commit,
 		MinTXID:          b.pos.TXID + 1,
 		MaxTXID:          b.pos.TXID + 1,
-		Timestamp:        0,
+		Timestamp:        ts.UnixMilli(),
 		PreApplyChecksum: b.pos.PostApplyChecksum,
 	}); err != nil {
 		tb.Fatalf("cannot encode header: %s", err)

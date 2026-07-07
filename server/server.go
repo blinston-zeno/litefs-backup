@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"log/slog"
+	"net"
 	"net/http"
 
 	"github.com/getsentry/sentry-go"
@@ -39,6 +40,7 @@ type Server struct {
 
 	group  errgroup.Group
 	server *http.Server
+	ln     net.Listener
 }
 
 func NewServer(config *lfsb.Config, store *store.Store) *Server {
@@ -68,14 +70,27 @@ func (s *Server) Open() error {
 		Handler: r,
 		Addr:    s.config.Address,
 	}
-	slog.Info("server listening", slog.String("addr", s.config.Address))
+
+	ln, err := net.Listen("tcp", s.config.Address)
+	if err != nil {
+		return err
+	}
+	s.ln = ln
+	slog.Info("server listening", slog.String("addr", s.ln.Addr().String()))
 
 	s.group.Go(func() error {
 		defer sentry.Recover()
-		return s.server.ListenAndServe()
+		if err := s.server.Serve(s.ln); err != nil && err != http.ErrServerClosed {
+			return err
+		}
+		return nil
 	})
 	return nil
 }
+
+// Addr returns the bound listener address (e.g. "127.0.0.1:54321").
+// Only valid after a successful call to Open().
+func (s *Server) Addr() net.Addr { return s.ln.Addr() }
 
 func (s *Server) Close() error {
 	if s.server != nil {

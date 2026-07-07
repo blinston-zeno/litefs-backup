@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"testing"
+	"time"
 
 	lfsb "github.com/stephen/litefs-backup"
 	"github.com/stephen/litefs-backup/httputil"
@@ -42,6 +44,20 @@ func NewClient(u url.URL) (*Client, error) {
 	}, nil
 }
 
+// NewClientForCluster is a convenience for tests against lfsb-server: it builds a
+// Client authenticated as the given cluster via the header
+// Authorization: "cluster <cluster>".
+func NewClientForCluster(tb testing.TB, baseURL url.URL, cluster string) *Client {
+	tb.Helper()
+
+	c, err := NewClient(baseURL)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	c.AuthToken = "cluster " + cluster
+	return c
+}
+
 // PosMap returns the replication position for all databases on the backup service.
 func (c *Client) PosMap(ctx context.Context) (map[string]ltx.Pos, error) {
 	req, err := c.newRequest(http.MethodGet, "/pos", nil, nil)
@@ -66,9 +82,146 @@ func (c *Client) PosMap(ctx context.Context) (map[string]ltx.Pos, error) {
 // contiguous with the latest LTX file on the backup service or else it
 // will return an ltx.PosMismatchError.
 func (c *Client) WriteTx(ctx context.Context, name string, r io.Reader) error {
+	resp, err := c.WriteTxRaw(ctx, name, r)
+	if err != nil {
+		return err
+	}
+	return resp.Body.Close()
+}
+
+// WriteTxRaw is WriteTx but returns the *http.Response so callers can read
+// response headers (e.g. Litefs-Hwm).
+func (c *Client) WriteTxRaw(ctx context.Context, name string, r io.Reader) (*http.Response, error) {
 	req, err := c.newRequest(http.MethodPost, "/db/tx", url.Values{
 		"db": {name},
 	}, r)
+	if err != nil {
+		return nil, err
+	}
+
+	return c.doRequest(ctx, req)
+}
+
+// Snapshot fetches a snapshot of the database in the given format ("", "ltx",
+// or "sqlite"). The caller is responsible for closing (and typically reading)
+// the response body.
+func (c *Client) Snapshot(ctx context.Context, name, format string) (*http.Response, error) {
+	q := url.Values{"db": {name}}
+	if format != "" {
+		q.Set("format", format)
+	}
+
+	req, err := c.newRequest(http.MethodGet, "/db/snapshot", q, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return c.doRequest(ctx, req)
+}
+
+// RestoreCheck calls GET /db/restore/check with the given query parameters
+// (typically "txid" or "timestamp") and returns the certified restore point.
+func (c *Client) RestoreCheck(ctx context.Context, name string, q url.Values) (txID ltx.TXID, ts time.Time, err error) {
+	qq := url.Values{"db": {name}}
+	for k := range q {
+		qq.Set(k, q.Get(k))
+	}
+
+	req, err := c.newRequest(http.MethodGet, "/db/restore/check", qq, nil)
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+
+	resp, err := c.doRequest(ctx, req)
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	var body struct {
+		Timestamp time.Time `json:"timestamp"`
+		TXID      ltx.TXID  `json:"txID"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return 0, time.Time{}, err
+	}
+	return body.TXID, body.Timestamp, nil
+}
+
+// Restore calls POST /db/restore with the given query parameters (typically
+// "txid" or "timestamp") and returns the new TXID created by the restore.
+func (c *Client) Restore(ctx context.Context, name string, q url.Values) (ltx.TXID, error) {
+	qq := url.Values{"db": {name}}
+	for k := range q {
+		qq.Set(k, q.Get(k))
+	}
+
+	req, err := c.newRequest(http.MethodPost, "/db/restore", qq, nil)
+	if err != nil {
+		return 0, err
+	}
+
+	resp, err := c.doRequest(ctx, req)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	var body struct {
+		TXID ltx.TXID `json:"txID"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return 0, err
+	}
+	return body.TXID, nil
+}
+
+// Upload uploads a raw SQLite database to the backup service, returning the
+// TXID of the resulting snapshot.
+func (c *Client) Upload(ctx context.Context, name string, r io.Reader) (ltx.TXID, error) {
+	req, err := c.newRequest(http.MethodPost, "/db/upload", url.Values{
+		"db": {name},
+	}, r)
+	if err != nil {
+		return 0, err
+	}
+
+	resp, err := c.doRequest(ctx, req)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	var body struct {
+		TXID ltx.TXID `json:"txID"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return 0, err
+	}
+	return body.TXID, nil
+}
+
+// Info fetches GET /db/info. The caller is responsible for closing (and
+// typically reading/decoding) the response body.
+func (c *Client) Info(ctx context.Context, name string, all bool) (*http.Response, error) {
+	q := url.Values{"db": {name}}
+	if all {
+		q.Set("all", "")
+	}
+
+	req, err := c.newRequest(http.MethodGet, "/db/info", q, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return c.doRequest(ctx, req)
+}
+
+// DeleteDB deletes a database via DELETE /db.
+func (c *Client) DeleteDB(ctx context.Context, name string) error {
+	req, err := c.newRequest(http.MethodDelete, "/db", url.Values{
+		"db": {name},
+	}, nil)
 	if err != nil {
 		return err
 	}

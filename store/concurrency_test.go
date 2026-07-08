@@ -1224,7 +1224,13 @@ func TestDefect_RetentionDeletesFilesUnderActiveSnapshotPlan(t *testing.T) {
 	s := newStore(t, dir)
 	hc := newHookClient(NewFileStorageClient(filepath.Dir(dir)))
 	s.RemoteClient = hc
-	s.Levels[1].Retention = time.Nanosecond
+	// Practically-instant L1 retention to force EnforceRemoteRetention to
+	// race the snapshot plan below. L2's interval is lowered to match so
+	// this still satisfies CompactionLevels.Validate's Retention(L1) >
+	// Interval(L2) invariant (D6b) while remaining effectively immediate
+	// relative to real wall-clock test execution.
+	s.Levels[1].Retention = 2 * time.Nanosecond
+	s.Levels[2].Interval = time.Nanosecond
 	if err := s.Open(context.Background()); err != nil {
 		t.Fatal(err)
 	}

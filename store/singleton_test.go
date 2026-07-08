@@ -505,8 +505,6 @@ func TestDefect_TwoStoresOneBucket_RetentionDeletesPeerFiles(t *testing.T) {
 }
 
 func TestCompactionLevels_ValidateRetentionVsNextInterval(t *testing.T) {
-	testingutil.SkipUntilFixed(t, "D6b: CompactionLevels.Validate does not enforce Retention(L) > Interval(L+1), so a peer's aggressive L1 retention can silently undercut L2's restore granularity")
-
 	levels := store.CompactionLevels{
 		{Level: 0},
 		{Level: 1, Interval: 10 * time.Second, Retention: time.Nanosecond},

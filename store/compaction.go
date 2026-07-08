@@ -212,8 +212,10 @@ func (s *Store) compactDBToL1(ctx context.Context, tx *sql.Tx, cluster, database
 	}
 
 	// Request next level compaction.
-	if err := requestCompaction(ctx, tx, db.ID, 2, rand.Int()); err != nil {
-		return StoragePath{}, fmt.Errorf("request next level compaction: %w", err)
+	if nextLevel := s.Levels.NextLevel(1); nextLevel != -1 {
+		if err := requestCompaction(ctx, tx, db.ID, nextLevel, rand.Int()); err != nil {
+			return StoragePath{}, fmt.Errorf("request next level compaction: %w", err)
+		}
 	}
 
 	if err := increaseHWM(ctx, tx, db.ID, maxTXID); err != nil {

@@ -1372,13 +1372,12 @@ func TestStore_TwoLevelConfig_ChainToSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Documents the dead level-2 request row (current hardcoded behavior);
-	// this part is expected to pass even before DEF-3 is fixed.
-	if _, ok := compactionRequests(t, s, "bkt", "db")[2]; !ok {
-		t.Fatal("expected dead level-2 request row (compactDBToL1 hardcodes level 2)")
+	// DEF-3 FIXED (Phase 4b): compactDBToL1 now requests s.Levels.NextLevel(1)
+	// instead of hardcoding level 2, so a two-level {L0,L1} config chains
+	// straight to the snapshot level instead of leaving a dead level-2 request.
+	if _, ok := compactionRequests(t, s, "bkt", "db")[2]; ok {
+		t.Fatal("unexpected dead level-2 request row (compactDBToL1 should not hardcode level 2)")
 	}
-
-	testingutil.SkipUntilFixed(t, "DEF-3: compactDBToL1 hardcodes requestCompaction(...,2,...) instead of s.Levels.NextLevel(1), so a two-level {L0,L1} config never chains to snapshot compaction")
 
 	if _, ok := compactionRequests(t, s, "bkt", "db")[lfsb.CompactionLevelSnapshot]; !ok {
 		t.Fatal("expected level-9 request so snapshots (and L1 GC upstream of them) can ever run")

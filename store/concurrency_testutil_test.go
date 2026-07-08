@@ -3,6 +3,7 @@ package store_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"sync"
 	"testing"
@@ -11,6 +12,26 @@ import (
 	"github.com/stephen/litefs-backup/store"
 	"github.com/superfly/ltx"
 )
+
+// restoreToTxWithRetry calls RestoreToTx, retrying (against a freshly
+// re-observed position) whenever it reports a *ltx.PosMismatchError -- the
+// expected, typed conflict signal (D1/EPOSMISMATCH) when some other commit
+// (another restore, or a plain write) lands between this restore's position
+// read and its own append. This is exactly what a real caller is expected to
+// do on that error; it is not a workaround for flakiness.
+func restoreToTxWithRetry(ctx context.Context, s *store.Store, cluster, database string, txID ltx.TXID) (ltx.TXID, error) {
+	var lastErr error
+	for attempt := 0; attempt < 50; attempt++ {
+		newTX, err := s.RestoreToTx(ctx, cluster, database, txID)
+		var pmErr *ltx.PosMismatchError
+		if errors.As(err, &pmErr) {
+			lastErr = err
+			continue
+		}
+		return newTX, err
+	}
+	return 0, lastErr
+}
 
 // hookClient wraps an inner store.StorageClient with optional interception
 // points. Prefer this over mock.StorageClient when only 1-2 methods need

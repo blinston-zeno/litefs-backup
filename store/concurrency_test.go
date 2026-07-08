@@ -504,6 +504,17 @@ func TestConcurrency_RestoreVsWrite_ChainInvariant(t *testing.T) {
 					time.Sleep(5 * time.Millisecond)
 					continue
 				}
+				var pmErr *ltx.PosMismatchError
+				if errors.As(err, &pmErr) {
+					// D1: a plain write landed between this restore's pos
+					// read and its own append -- the expected typed conflict
+					// (EPOSMISMATCH), not a silent overwrite. No txn was
+					// committed; retry against a fresh position, exactly as
+					// the writer above is expected to do when a restore beats
+					// it (see writerStopped).
+					time.Sleep(5 * time.Millisecond)
+					continue
+				}
 				t.Errorf("restore(%s): unexpected error: %s", target, err)
 				return
 			}
@@ -561,8 +572,6 @@ func (s *signalOnFinalReadReader) Read(p []byte) (int, error) {
 }
 
 func TestDefect_RestoreSilentlyDiscardsConcurrentWrite(t *testing.T) {
-	testingutil.SkipUntilFixed(t, "D1: RestoreToTx commits against a stale pos: AppendSnapshot re-anchors minTXID/preApplyChecksum inside WriteTx (store.go L270-274), so a write committed after the restore's pos-read (L453-457) is silently shadowed with no conflict signal")
-
 	dir := t.TempDir()
 	s := newStore(t, dir)
 	hc := newHookClient(NewFileStorageClient(filepath.Dir(dir)))
@@ -661,8 +670,6 @@ func TestDefect_RestoreStalePosReadReturnsTxNotAvailable(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping in short mode")
 	}
-	testingutil.SkipUntilFixed(t, "D2: RestoreToTx reads pos outside any lock (store.go L453-465); a restore to a txid a concurrent writer commits microseconds earlier can spuriously return ErrTxNotAvailable")
-
 	s := newOpenStore(t, t.TempDir())
 	ctx := context.Background()
 
@@ -738,6 +745,12 @@ func TestConcurrency_ConcurrentRestores_ForwardOnlyChain(t *testing.T) {
 		}
 		prevPos := before.TXID
 
+		// Two concurrent restores race like a restore racing a plain write
+		// (D1): whichever commits second finds it observed a now-stale
+		// position and gets a *ltx.PosMismatchError instead of silently
+		// re-anchoring past the winner. restoreToTxWithRetry retries on that
+		// conflict -- what a real caller is expected to do -- so both still
+		// land, serialized, at distinct forward txids.
 		var results [2]struct {
 			txid ltx.TXID
 			err  error
@@ -748,7 +761,7 @@ func TestConcurrency_ConcurrentRestores_ForwardOnlyChain(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				txid, err := s.RestoreToTx(ctx, "bkt", "db", target)
+				txid, err := restoreToTxWithRetry(ctx, s, "bkt", "db", target)
 				results[i].txid, results[i].err = txid, err
 			}()
 		}

@@ -45,6 +45,25 @@ const (
 type WriteTxOptions struct {
 	AppendSnapshot bool
 	Timestamp      time.Time
+
+	// ExpectedPriorPos, when set, fixes the position that an AppendSnapshot
+	// write is anchored to (its resulting min/max txid and pre-apply
+	// checksum are derived from *ExpectedPriorPos, not from a fresh read of
+	// the database's current position taken under the write lock here).
+	//
+	// RestoreToTx sets this to the position it observed before building the
+	// (potentially slow, e.g. remote-fetched) restore snapshot: without it, a
+	// write that commits in between would be silently spliced over -- the
+	// restore would re-anchor to whatever the current position happens to be
+	// at commit time and discard the intervening write with no conflict
+	// signal (D1). With it, the contiguity check below compares the fresh
+	// current position against this fixed expectation and surfaces a normal
+	// ltx.PosMismatchError/EPOSMISMATCH conflict if they differ.
+	//
+	// Left nil (e.g. by StoreDatabase, which has no "as of" position and
+	// always intends to append on top of whatever is current), the append
+	// keeps the prior dynamic-re-anchor behavior.
+	ExpectedPriorPos *ltx.Pos
 }
 
 func NewStore(config *lfsb.Config) *Store {
@@ -380,11 +399,19 @@ func (s *Store) WriteTx(ctx context.Context, cluster, database string, r io.Read
 	preApplyChecksum := hdr.PreApplyChecksum
 
 	// If this is a restore or a replacement, update the header to be contiguous
-	// with the previous transaction.
+	// with the previous transaction. See WriteTxOptions.ExpectedPriorPos: when
+	// the caller supplied a fixed prior position, anchor to that instead of a
+	// fresh read of db's current position, so the contiguity check just below
+	// actually checks something (a concurrent write is a real conflict, not a
+	// silent re-anchor).
 	if opt.AppendSnapshot {
-		minTXID = db.TXID + 1
-		maxTXID = db.TXID + 1
-		preApplyChecksum = db.PostApplyChecksum
+		anchor := db.Pos()
+		if opt.ExpectedPriorPos != nil {
+			anchor = *opt.ExpectedPriorPos
+		}
+		minTXID = anchor.TXID + 1
+		maxTXID = anchor.TXID + 1
+		preApplyChecksum = anchor.PostApplyChecksum
 	}
 
 	// Verify that LTX file is contiguous.
@@ -581,20 +608,43 @@ func (s *Store) FindStoragePathByTimestamp(ctx context.Context, cluster, databas
 func (s *Store) RestoreToTx(ctx context.Context, cluster, database string, txID ltx.TXID) (ltx.TXID, error) {
 	logger := s.dbLogger(cluster, database)
 
-	// Read TXID + post-apply checksum from last LTX file.
+	// Read TXID + post-apply checksum from last LTX file. This read happens
+	// outside any write lock, so on its own it can be momentarily stale
+	// relative to a writer that is in the middle of committing: a txID that a
+	// concurrent writer commits microseconds after this read would otherwise
+	// spuriously look "not available" (D2). Give such an in-flight commit a
+	// brief, bounded window to land before giving up, rather than failing on
+	// a read that was simply taken a moment too early.
 	db, err := s.FindDBByName(ctx, cluster, database)
 	if err != nil {
 		return 0, err
 	}
 	pos := db.Pos()
 
-	if txID > pos.TXID {
-		logger.Debug("restore to non-existing pos requested",
-			slog.String("pos", pos.String()),
-			slog.String("tx", txID.String()),
-		)
-		return 0, lfsb.ErrTxNotAvailable
-	} else if txID == pos.TXID {
+	const (
+		availabilityRetryLimit    = 200
+		availabilityRetryInterval = 500 * time.Microsecond
+	)
+	for attempt := 0; txID > pos.TXID; attempt++ {
+		if attempt >= availabilityRetryLimit {
+			logger.Debug("restore to non-existing pos requested",
+				slog.String("pos", pos.String()),
+				slog.String("tx", txID.String()),
+			)
+			return 0, lfsb.ErrTxNotAvailable
+		}
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(availabilityRetryInterval):
+		}
+		if db, err = s.FindDBByName(ctx, cluster, database); err != nil {
+			return 0, err
+		}
+		pos = db.Pos()
+	}
+
+	if txID == pos.TXID {
 		logger.Debug("restore to last pos requested",
 			slog.String("pos", pos.String()),
 			slog.String("tx", txID.String()),
@@ -622,9 +672,19 @@ func (s *Store) RestoreToTx(ctx context.Context, cluster, database string, txID 
 		return 0, err
 	}
 
+	// pos was observed above, before the potentially slow snapshot fetch
+	// (which may hit remote storage). Pass it through as ExpectedPriorPos so
+	// WriteTx re-validates it under the write lock, immediately before
+	// appending: a write that committed while the snapshot was being built
+	// now surfaces as a normal ltx.PosMismatchError/EPOSMISMATCH conflict
+	// instead of being silently discarded by re-anchoring on top of it (D1).
+	// The caller is expected to retry the restore (against a fresh position)
+	// on that error, exactly as it would for any other optimistic-concurrency
+	// write conflict.
 	newPos, err := s.WriteTx(ctx, cluster, database, f, &WriteTxOptions{
-		AppendSnapshot: true,
-		Timestamp:      s.Now(),
+		AppendSnapshot:   true,
+		Timestamp:        s.Now(),
+		ExpectedPriorPos: &pos,
 	})
 	if err != nil {
 		return 0, err

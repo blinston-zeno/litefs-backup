@@ -960,7 +960,8 @@ func TestRestoreConcurrency_WriteTxDuringRestore(t *testing.T) {
 	}
 
 	// Concurrent write (v5-as-diff-on-v4) lands while the restore snapshot is
-	// mid-materialization. It must succeed and be superseded by the restore.
+	// mid-materialization. It must succeed (see the conflict check below for
+	// what then happens to the already-in-flight restore).
 	r, _ := testingutil.PageDiffLTX(t, versions[3].Bytes, versions[3].Bytes, 4096, positions[3], ts0.Add(40*time.Minute))
 	if _, err := s.WriteTx(ctx, "cl", "db", r, nil); err != nil {
 		t.Fatalf("concurrent write failed: %v", err)
@@ -973,22 +974,42 @@ func TestRestoreConcurrency_WriteTxDuringRestore(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("timed out waiting for restore to complete")
 	}
-	if restoreErr != nil {
-		t.Fatalf("restore failed: %v", restoreErr)
-	}
-	if want, got := ltx.TXID(6), newTX; want != got {
-		t.Fatalf("newTX=%s, want %s (restore should re-read db.TXID+1 inside its immediate tx)", got, want)
+
+	// ...and, per the corrected restore-toctou contract (D1), it must NOT be
+	// silently discarded by the restore that was already in flight: the
+	// restore observed pos=4 before its snapshot was materialized, so its
+	// append is anchored to pos=4 and now conflicts with the pos=5 the
+	// concurrent write actually landed at, surfacing a normal
+	// ltx.PosMismatchError/EPOSMISMATCH instead of quietly re-anchoring past
+	// tx 5 and discarding it.
+	var pmErr *ltx.PosMismatchError
+	if !errors.As(restoreErr, &pmErr) {
+		t.Fatalf("restoreErr = %v, want a *ltx.PosMismatchError (the write that landed mid-restore must be a conflict, not silently discarded)", restoreErr)
 	}
 
 	db, err := s.FindDBByName(ctx, "cl", "db")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want, got := ltx.TXID(6), db.Pos().TXID; want != got {
-		t.Fatalf("pos txid=%s, want %s", got, want)
+	if want, got := ltx.TXID(5), db.Pos().TXID; want != got {
+		t.Fatalf("pos txid=%s, want %s (the concurrent write must remain the current head; the failed restore must not have applied anything)", got, want)
 	}
-	if want, got := positions[1].PostApplyChecksum, db.Pos().PostApplyChecksum; want != got {
-		t.Fatalf("checksum=%s, want %s", got, want)
+
+	var buf5 bytes.Buffer
+	if err := s.WriteDatabaseTo(ctx, "cl", "db", 5, &buf5); err != nil {
+		t.Fatal(err)
+	}
+	testingutil.RequireSQLiteEqual(t, buf5.Bytes(), versions[3].Rows)
+
+	// The caller retries the restore against a fresh position (exactly as it
+	// would for any other optimistic-concurrency write conflict); with no
+	// more concurrent activity, it now succeeds and lands right after tx 5.
+	newTX, restoreErr = s.RestoreToTx(ctx, "cl", "db", 2)
+	if restoreErr != nil {
+		t.Fatalf("retried restore failed: %v", restoreErr)
+	}
+	if want, got := ltx.TXID(6), newTX; want != got {
+		t.Fatalf("newTX=%s, want %s", got, want)
 	}
 
 	var buf6 bytes.Buffer
@@ -996,12 +1017,6 @@ func TestRestoreConcurrency_WriteTxDuringRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	testingutil.RequireSQLiteEqual(t, buf6.Bytes(), versions[1].Rows)
-
-	var buf5 bytes.Buffer
-	if err := s.WriteDatabaseTo(ctx, "cl", "db", 5, &buf5); err != nil {
-		t.Fatal(err)
-	}
-	testingutil.RequireSQLiteEqual(t, buf5.Bytes(), versions[3].Rows)
 }
 
 func TestRestoreConcurrency_TwoRestoresSerialize(t *testing.T) {
@@ -1016,17 +1031,23 @@ func TestRestoreConcurrency_TwoRestoresSerialize(t *testing.T) {
 		positions[i] = pusher.push(ctx, v, ts0.Add(time.Duration(i)*10*time.Minute))
 	}
 
+	// Two concurrent restores race exactly like a restore racing a plain
+	// write (D1): whichever commits second finds the position it observed is
+	// stale and gets a *ltx.PosMismatchError instead of silently re-anchoring
+	// past the winner. restoreToTxWithRetry retries on that conflict -- what
+	// a real caller is expected to do -- so both still land, serialized, at
+	// distinct forward txids.
 	var wg sync.WaitGroup
 	var err1, err2 error
 	var tx1, tx2 ltx.TXID
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		tx1, err1 = s.RestoreToTx(ctx, "cl", "db", 1)
+		tx1, err1 = restoreToTxWithRetry(ctx, s, "cl", "db", 1)
 	}()
 	go func() {
 		defer wg.Done()
-		tx2, err2 = s.RestoreToTx(ctx, "cl", "db", 2)
+		tx2, err2 = restoreToTxWithRetry(ctx, s, "cl", "db", 2)
 	}()
 	wg.Wait()
 

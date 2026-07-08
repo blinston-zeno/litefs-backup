@@ -170,12 +170,48 @@ func (s *Store) compactDBToL1(ctx context.Context, tx *sql.Tx, cluster, database
 	defer func() { _ = os.Remove(tempFile.Name()) }()
 	defer func() { _ = tempFile.Close() }()
 
+	db, err := findDBByName(ctx, tx, cluster, database)
+	if err != nil {
+		return StoragePath{}, err
+	}
+
 	// Determine the starting TXID based on the highest TXID in the level.
 	_, prevMaxTXID, err := StorageTXIDRange(ctx, s.RemoteClient, cluster, database, 1)
 	if err != nil {
 		return StoragePath{}, fmt.Errorf("level max transaction id: %w", err)
 	}
 	minTXID := prevMaxTXID + 1
+
+	// D5: a fresh local instance (e.g. bootstrapped from a snapshot after a
+	// failover/restart on an already-used bucket) starts its own lineage at
+	// whatever TXID its earliest local txn begins at, which can straddle
+	// TXIDs that L1 already considered durable from a previous incarnation
+	// of the primary. When that happens, minTXID (derived from the stale
+	// remote L1 high-water mark) falls INSIDE that local txn's range instead
+	// of lining up on one of its boundaries, so no local txn ever starts
+	// exactly at minTXID and findTxnByMinTXID fails forever: L1 can never
+	// advance even though new writes keep landing locally (livelock).
+	//
+	// Reseed by realigning to our own lineage's boundary and superseding
+	// whatever was in L1 under that range -- since our earliest local txn's
+	// range fully covers (and extends past) it, it's the same lineage,
+	// just a strict superset.
+	var staleL1Paths []StoragePath
+	firstTxn, err := findFirstTxn(ctx, tx, db.ID)
+	if err != nil {
+		return StoragePath{}, fmt.Errorf("find first local txn: %w", err)
+	}
+	if firstTxn.MinTXID < minTXID && minTXID <= firstTxn.MaxTXID {
+		logger.Info("reseeding L1 compaction floor to local lineage boundary",
+			slog.String("stale_min_txid", minTXID.String()),
+			slog.String("reseed_min_txid", firstTxn.MinTXID.String()))
+
+		minTXID = firstTxn.MinTXID
+
+		if staleL1Paths, err = FindStoragePaths(ctx, s.RemoteClient, cluster, database, 1, nil); err != nil {
+			return StoragePath{}, fmt.Errorf("find stale level 1 paths: %w", err)
+		}
+	}
 
 	header, trailer, err := s.WriteLTXPageRangeFrom(ctx, cluster, database, minTXID, tempFile)
 	if err != nil {
@@ -200,9 +236,12 @@ func (s *Store) compactDBToL1(ctx context.Context, tx *sql.Tx, cluster, database
 		return StoragePath{}, fmt.Errorf("write storage file: %w", err)
 	}
 
-	db, err := findDBByName(ctx, tx, cluster, database)
-	if err != nil {
-		return StoragePath{}, err
+	// Now that the reseeded file is safely durable, remove the stale files
+	// it supersedes so L1 stays gap-free and non-overlapping.
+	if len(staleL1Paths) > 0 {
+		if err := s.RemoteClient.DeleteFiles(ctx, staleL1Paths); err != nil {
+			return StoragePath{}, fmt.Errorf("delete superseded level 1 files: %w", err)
+		}
 	}
 
 	if retention := s.Levels[0].Retention; retention > 0 {

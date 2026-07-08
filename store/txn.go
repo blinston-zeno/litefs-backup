@@ -75,6 +75,31 @@ func findTxnByMinTXID(ctx context.Context, tx DBTX, dbID int, minTXID ltx.TXID) 
 	return findTxnByTXIDRange(ctx, tx, dbID, minTXID, maxTXID)
 }
 
+// findFirstTxn returns the earliest (lowest MinTXID) locally known txn for a
+// database. Used to detect a fresh/reseeded local lineage whose starting
+// boundary may not line up with what remote storage last considered durable
+// (see D5 in compactDBToL1).
+func findFirstTxn(ctx context.Context, tx DBTX, dbID int) (*Txn, error) {
+	var minTXID, maxTXID ltx.TXID
+	if err := tx.QueryRowContext(ctx, `
+		SELECT min_txid, max_txid
+		FROM txns
+		WHERE db_id = ?
+		ORDER BY min_txid
+		LIMIT 1
+	`,
+		dbID,
+	).Scan(
+		&minTXID, &maxTXID,
+	); err == sql.ErrNoRows {
+		return nil, lfsb.ErrTxNotAvailable
+	} else if err != nil {
+		return nil, err
+	}
+
+	return findTxnByTXIDRange(ctx, tx, dbID, minTXID, maxTXID)
+}
+
 func findTxnByTXIDRange(ctx context.Context, tx DBTX, dbID int, minTXID, maxTXID ltx.TXID) (*Txn, error) {
 	txn := Txn{DBID: dbID}
 

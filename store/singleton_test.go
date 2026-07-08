@@ -393,8 +393,6 @@ func TestDefect_TwoStoresOneBucket_DivergentLineagesCorruptLevel(t *testing.T) {
 }
 
 func TestDefect_SecondServerFreshLocalState_CompactionLivelock(t *testing.T) {
-	testingutil.SkipUntilFixed(t, "D5: fresh-local-state server on a used bucket computes minTXID = remote L1 max + 1, which can fall inside the bootstrap snapshot txn; findTxnByMinTXID then fails forever and ProcessCompaction never marks the request complete, so L1 never advances though /pos keeps climbing")
-
 	sharedDir := t.TempDir()
 	ctx := context.Background()
 

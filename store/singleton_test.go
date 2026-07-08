@@ -50,8 +50,6 @@ func newRawStore(tb testing.TB, sharedDir string) *store.Store {
 // ---------------------------------------------------------------------------
 
 func TestDefect_DropDBConcurrentCompactionLeavesOrphanRemoteFiles(t *testing.T) {
-	testingutil.SkipUntilFixed(t, "D3: DropDB sweeps remote storage before its sqlite tx (retention.go); a compaction interleaved after the sweep re-uploads a file, leaving an orphan remote file that poisons StorageTXIDRange seeding for a recreated db of the same name")
-
 	dir := t.TempDir()
 	s := newStore(t, dir)
 	hc := newHookClient(NewFileStorageClient(filepath.Dir(dir)))

@@ -34,6 +34,46 @@ func (s *Store) DeleteCluster(ctx context.Context, cluster string) error {
 
 // DropDB hard deletes the database from the sqlite database and remote storage.
 func (s *Store) DropDB(ctx context.Context, cluster, database string) error {
+	if err := s.sweepRemoteDB(ctx, cluster, database); err != nil {
+		return err
+	}
+
+	tx, err := sqliteutil.BeginImmediate(s.db)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	db, err := findDBByName(ctx, tx, cluster, database)
+	if err != nil {
+		return err
+	}
+
+	if err := deleteDB(ctx, tx, db.ID); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+
+	// D3: a compaction racing with the sweep above can find the db row still
+	// present (it hasn't been deleted yet) and write a brand new remote file
+	// for a level we already swept, after we listed & deleted its files but
+	// before we deleted the db row. Because sqlite serializes write
+	// transactions, that compaction's local commit (which happens only after
+	// its remote write) must land either fully before or fully after our
+	// delete tx above -- it cannot straddle it. So sweep once more now that
+	// the db row is gone: any file such a race left behind is durable by now,
+	// and any compaction attempt from this point on will fail to find the
+	// (deleted) db and can no longer write anything, so this second pass is
+	// guaranteed to leave zero remote files behind.
+	return s.sweepRemoteDB(ctx, cluster, database)
+}
+
+// sweepRemoteDB deletes all remote storage files for a database across every
+// compaction level (L1 through the snapshot level).
+func (s *Store) sweepRemoteDB(ctx context.Context, cluster, database string) error {
 	for level := 1; level <= lfsb.CompactionLevelSnapshot; level++ {
 		paths, err := FindStoragePaths(ctx, s.RemoteClient, cluster, database, level, nil)
 		if err != nil {
@@ -52,23 +92,7 @@ func (s *Store) DropDB(ctx context.Context, cluster, database string) error {
 			return err
 		}
 	}
-
-	tx, err := sqliteutil.BeginImmediate(s.db)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	db, err := findDBByName(ctx, tx, cluster, database)
-	if err != nil {
-		return err
-	}
-
-	if err := deleteDB(ctx, tx, db.ID); err != nil {
-		return err
-	}
-
-	return tx.Commit()
+	return nil
 }
 
 func (s *Store) EnforceL0Retention(ctx context.Context, tx *sql.Tx, db *DB, maxTXID ltx.TXID, ts time.Time) error {

@@ -221,12 +221,20 @@ func TestClientDeadEndpoints404(t *testing.T) {
 	ctx := context.Background()
 
 	// hardening: delete these methods; see specs/cli.md B9. This test pins
-	// their current (opaque) 404 behavior against the live server.
+	// their current dead-route behavior against the live server. HWM used
+	// to be in this list too, but GET /hwm is now implemented (G-15), so
+	// c.HWM() is covered by TestClientHWM instead.
+	//
+	// The exact error text pinned here changed under G-15: chi's
+	// NotFoundHandler now emits the same {code,error} JSON contract as
+	// every other error (server.Open, "ENOTFOUND"), which the client
+	// decodes into a real *lfsb.Error instead of falling through
+	// decodeResponseError's json-decode-failure fallback (the old, opaque
+	// "internal error: code=404").
 	tests := []struct {
 		name string
 		call func() error
 	}{
-		{"hwm", func() error { _, err := c.HWM(ctx); return err }},
 		{"list_clusters", func() error { _, err := c.ListClusters(ctx, nil); return err }},
 		{"regions", func() error { _, err := c.Regions(ctx); return err }},
 		{"create_cluster", func() error { _, err := c.CreateCluster(ctx, "c", "r"); return err }},
@@ -236,10 +244,27 @@ func TestClientDeadEndpoints404(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			err := tc.call()
-			if err == nil || err.Error() != "internal error: code=404" {
-				t.Errorf("err = %v, want %q", err, "internal error: code=404")
+			if err == nil || err.Error() != "no such route [ENOTFOUND]" {
+				t.Errorf("err = %v, want %q", err, "no such route [ENOTFOUND]")
 			}
 		})
+	}
+}
+
+// TestClientHWM proves GET /hwm is implemented (G-15: it used to be a dead
+// client-method-without-endpoint - Client.HWM() called a route the server
+// never registered, always 404ing). Mirrors Client.Pos()'s empty-cluster
+// case: a cluster with no databases reports an empty map.
+func TestClientHWM(t *testing.T) {
+	baseURL := startServerForClientTests(t)
+	c := &client.Client{URL: baseURL, Token: "cluster testcluster"}
+
+	m, err := c.HWM(context.Background())
+	if err != nil {
+		t.Fatalf("HWM: %s", err)
+	}
+	if len(m) != 0 {
+		t.Fatalf("HWM = %#v, want empty map for a cluster with no databases", m)
 	}
 }
 

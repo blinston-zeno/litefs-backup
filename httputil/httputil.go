@@ -110,6 +110,18 @@ func Error(w http.ResponseWriter, r *http.Request, err error) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
+// WriteJSONError writes an ErrorResponse JSON body under the given HTTP
+// status and error code/message. Unlike Error, which derives the status
+// from an *lfsb.Error's ErrorType via the fixed typeToCode table, this
+// takes the status directly - for responses that don't fit that table,
+// such as chi's NotFound/MethodNotAllowed handlers (404/405), which have no
+// corresponding lfsb.ErrorType (G-15).
+func WriteJSONError(w http.ResponseWriter, status int, code, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(ErrorResponse{Code: code, Error: message})
+}
+
 // Err returns an LFSC error from an error response.
 func (r *ErrorResponse) Err(statusCode int) error {
 	switch r.Code {

@@ -157,10 +157,16 @@ func TestCheckClusterNoAuth_ValidHeader(t *testing.T) {
 // T2: TestCheckClusterNoAuth_InvalidFormat
 func TestCheckClusterNoAuth_InvalidFormat(t *testing.T) {
 	const wantMsg = "authorization header invalid format"
+	// With no Authorization header at all and enforcement off (CheckClusterNoAuth
+	// == CheckClusterAuth(nil)), the middleware falls back to ?cluster= (G-07);
+	// the request here has no query string either, so it's still rejected, but
+	// with a message naming both ways to supply the cluster instead of implying
+	// a malformed header that was never sent.
+	const wantMsgNoCluster = "cluster required: set '?cluster=' or an 'Authorization: cluster <name>' header"
 
 	cases := []authCase{
-		{name: "missing_header", omitHeader: true, wantStatus: http.StatusUnauthorized, wantCode: "EINVALIDAUTH", wantErrMsg: wantMsg},
-		{name: "empty_value", auth: "", wantStatus: http.StatusUnauthorized, wantCode: "EINVALIDAUTH", wantErrMsg: wantMsg},
+		{name: "missing_header", omitHeader: true, wantStatus: http.StatusUnauthorized, wantCode: "EINVALIDAUTH", wantErrMsg: wantMsgNoCluster},
+		{name: "empty_value", auth: "", wantStatus: http.StatusUnauthorized, wantCode: "EINVALIDAUTH", wantErrMsg: wantMsgNoCluster},
 		{name: "scheme_bearer", auth: "Bearer foo", wantStatus: http.StatusUnauthorized, wantCode: "EINVALIDAUTH", wantErrMsg: wantMsg},
 		{name: "scheme_token", auth: "token foo", wantStatus: http.StatusUnauthorized, wantCode: "EINVALIDAUTH", wantErrMsg: wantMsg},
 		{name: "scheme_basic_b64", auth: "Basic Y2x1c3Rlcjpmb28=", wantStatus: http.StatusUnauthorized, wantCode: "EINVALIDAUTH", wantErrMsg: wantMsg},
@@ -616,6 +622,108 @@ func TestCheckClusterAuth_Disabled(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestCheckClusterAuth_QueryClusterFallback exercises G-07: when
+// enforcement is off and the request carries no Authorization header at
+// all, the cluster name is read from "?cluster=" instead - the wire format
+// the real LiteFS client (litefs/lfsc.BackupClient) actually sends when no
+// LITEFS_CLOUD_TOKEN is configured (it always sets ?cluster=, and only sets
+// the Authorization header when a token is present). Without this
+// fallback, a token-less LiteFS node's real requests would 401 forever
+// even though auth is intentionally disabled.
+func TestCheckClusterAuth_QueryClusterFallback(t *testing.T) {
+	t.Run("disabled_no_header_uses_query", func(t *testing.T) {
+		rec := &nextRecorder{}
+		chain := httputil.CheckClusterAuth(nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rec.called = true
+			rec.cluster = httputil.ClusterNameFromContext(r.Context())
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		req := httptest.NewRequest(http.MethodGet, "/pos?cluster=foo", nil)
+		rr := httptest.NewRecorder()
+		chain.ServeHTTP(rr, req)
+
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rr.Code)
+		}
+		if !rec.called || rec.cluster != "foo" {
+			t.Fatalf("rec = %+v, want called with cluster=foo", rec)
+		}
+	})
+
+	t.Run("disabled_no_header_no_query_still_rejected", func(t *testing.T) {
+		rec := &nextRecorder{}
+		chain := httputil.CheckClusterAuth(nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rec.called = true
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		req := httptest.NewRequest(http.MethodGet, "/pos", nil)
+		rr := httptest.NewRecorder()
+		chain.ServeHTTP(rr, req)
+
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401", rr.Code)
+		}
+		if rec.called {
+			t.Fatal("next handler should not have been called")
+		}
+		er := decodeErr(t, rr)
+		if er.Code != "EINVALIDAUTH" {
+			t.Fatalf("code = %q, want EINVALIDAUTH", er.Code)
+		}
+	})
+
+	t.Run("header_present_takes_priority_over_query", func(t *testing.T) {
+		rec := &nextRecorder{}
+		chain := httputil.CheckClusterAuth(nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rec.called = true
+			rec.cluster = httputil.ClusterNameFromContext(r.Context())
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		req := httptest.NewRequest(http.MethodGet, "/pos?cluster=fromquery", nil)
+		req.Header.Set("Authorization", "cluster fromheader")
+		rr := httptest.NewRecorder()
+		chain.ServeHTTP(rr, req)
+
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rr.Code)
+		}
+		if rec.cluster != "fromheader" {
+			t.Fatalf("cluster = %q, want fromheader (header takes priority over query)", rec.cluster)
+		}
+	})
+
+	t.Run("enforced_no_header_query_cluster_not_enough", func(t *testing.T) {
+		// With tokens configured, a missing header must still be rejected
+		// even if ?cluster= is present - the fallback only applies when
+		// enforcement is off, so a request without a token can't slip
+		// through just by naming a cluster in the query string.
+		const token = "tok-aaaaaaaaaaaaaaaa"
+		rec := &nextRecorder{}
+		chain := httputil.CheckClusterAuth([]string{token})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rec.called = true
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		req := httptest.NewRequest(http.MethodGet, "/pos?cluster=foo", nil)
+		rr := httptest.NewRecorder()
+		chain.ServeHTTP(rr, req)
+
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401", rr.Code)
+		}
+		if rec.called {
+			t.Fatal("next handler should not have been called")
+		}
+		er := decodeErr(t, rr)
+		if er.Code != "EINVALIDAUTH" {
+			t.Fatalf("code = %q, want EINVALIDAUTH", er.Code)
+		}
+	})
 }
 
 // TestCheckClusterAuth_Enabled exercises the enforcement matrix from

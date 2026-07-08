@@ -55,6 +55,20 @@ func (s *Server) Open() error {
 	r := chi.NewRouter()
 	r.Use(httputil.CheckClusterAuth(s.config.AuthTokens))
 
+	// By default chi's NotFound/MethodNotAllowed handlers write a plain-text
+	// body, which breaks the {code,error} JSON contract every other
+	// response follows: the CLI/client's decodeResponseError json-decodes
+	// the body and, on failure, surfaces a misleading "internal error:
+	// code=404" instead of a real error code (G-15). Emit the same JSON
+	// shape as every other error (via httputil.WriteJSONError rather than
+	// httputil.Error, since 404/405 don't correspond to any lfsb.ErrorType).
+	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
+		httputil.WriteJSONError(w, http.StatusNotFound, "ENOTFOUND", "no such route")
+	})
+	r.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
+		httputil.WriteJSONError(w, http.StatusMethodNotAllowed, "EMETHODNOTALLOWED", "method not allowed")
+	})
+
 	if len(s.config.AuthTokens) > 0 {
 		slog.Info("authentication enabled", slog.Int("tokens", len(s.config.AuthTokens)))
 	} else {
@@ -72,6 +86,7 @@ func (s *Server) Open() error {
 	})
 
 	r.Get("/pos", httputil.APIHandler(s.handleGetPos))
+	r.Get("/hwm", httputil.APIHandler(s.handleGetHWM))
 
 	s.server = &http.Server{
 		Handler: r,

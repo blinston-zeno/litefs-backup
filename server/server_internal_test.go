@@ -2,12 +2,14 @@ package server
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	lfsb "github.com/stephen/litefs-backup"
 	"github.com/stephen/litefs-backup/internal/testingutil"
 	"github.com/stephen/litefs-backup/store"
+	"github.com/superfly/ltx"
 )
 
 // TestOpen_ServerTimeouts pins the Slowloris-hardening fix: the *http.Server
@@ -64,4 +66,29 @@ func TestOpen_ServerTimeouts(t *testing.T) {
 	if got := s.server.WriteTimeout; got != 0 {
 		t.Fatalf("WriteTimeout=%s, want 0 (unlimited, streaming large bodies)", got)
 	}
+}
+
+// TestHWMHeaderValue pins the G-16 fix: a successful POST /db/tx commit's
+// Litefs-Hwm response header must never be dropped just because the
+// second, purely informational post-commit lookup (done only to report the
+// db's HWM) failed. Falling through to a 500 with no header would make
+// LiteFS's WriteTx client treat an already-durable write as failed and
+// re-send it, which then 409s as EPOSMISMATCH since the backup is already
+// ahead of the resent tx.
+func TestHWMHeaderValue(t *testing.T) {
+	pos := ltx.Pos{TXID: 42}
+
+	t.Run("LookupSucceeds_UsesDBHWM", func(t *testing.T) {
+		db := &store.DB{HWM: 7}
+		if got, want := hwmHeaderValue(pos, db, nil), ltx.TXID(7).String(); got != want {
+			t.Fatalf("hwmHeaderValue=%q, want %q", got, want)
+		}
+	})
+
+	t.Run("LookupFails_FallsBackToWritePosition", func(t *testing.T) {
+		lookupErr := errors.New("boom")
+		if got, want := hwmHeaderValue(pos, nil, lookupErr), ltx.TXID(42).String(); got != want {
+			t.Fatalf("hwmHeaderValue=%q, want %q (falls back to the write's own position, not empty/panic on nil db)", got, want)
+		}
+	})
 }

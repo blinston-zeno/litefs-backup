@@ -1,0 +1,15 @@
+# byte-mirrors /etc/litefs/litefs.yml from recon/current-setup.md.
+# litefs expands ${VAR} itself at load time (ParseConfigPath, expandEnv=true by default),
+# so this file is shipped verbatim into the image and templated via container env.
+fuse:
+  dir: "/mnt/litefs/${LITEFS_NAME}/${LITEFS_MODE}"
+  allow-other: true
+data:
+  dir: "/var/lib/litefs/${LITEFS_NAME}"
+http:
+  addr: "0.0.0.0:${LITEFS_PORT}"
+lease:
+  type: "static"
+  hostname: "${LITEFS_HOSTNAME}"
+  candidate: ${LITEFS_CANDIDATE}
+  advertise-url: "http://${LITEFS_LEADER_IP}:${LITEFS_PORT}"

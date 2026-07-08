@@ -1,0 +1,26 @@
+# Builds lfsb-server + the lfsb CLI for the FUSE E2E stack (docker-compose.e2e.yml).
+# Bookworm/arm64 + CGO to match the mattn/go-sqlite3 driver and the production target.
+FROM golang:1.23-bookworm AS builder
+
+WORKDIR /src
+COPY . .
+
+ENV CGO_ENABLED=1 \
+    GOFLAGS=-mod=mod
+
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    --mount=type=cache,target=/go/pkg/mod \
+    go build -o /out/lfsb-server ./cmd/lfsb-server && \
+    go build -o /out/lfsb ./cmd/lfsb
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        sqlite3 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /out/lfsb-server /usr/local/bin/lfsb-server
+COPY --from=builder /out/lfsb /usr/local/bin/lfsb
+
+ENTRYPOINT ["/usr/local/bin/lfsb-server"]

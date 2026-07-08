@@ -1,0 +1,36 @@
+# Builds the litefs binary (blinston-zeno/litefs fork, v0.5.14) for the FUSE E2E
+# stack's "primary" service. Two build contexts:
+#   context:            this docker/ dir (only used for COPY of nothing extra)
+#   additional_contexts.litefs_src: the litefs source checkout (see docker-compose.e2e.yml)
+FROM golang:1.23-bookworm AS builder
+
+WORKDIR /litefs-src
+COPY --from=litefs_src . .
+
+ENV CGO_ENABLED=1 \
+    GOFLAGS=-buildvcs=false
+
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    --mount=type=cache,target=/go/pkg/mod \
+    go build -o /out/litefs ./cmd/litefs && \
+    /out/litefs version
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        fuse3 \
+        sqlite3 \
+        ca-certificates \
+        curl \
+        procps \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /etc/litefs /mnt/litefs /var/lib/litefs
+
+COPY --from=builder /out/litefs /usr/local/bin/litefs
+COPY litefs.e2e.yml /etc/litefs/litefs.yml
+
+# allow-other requires user_allow_other in /etc/fuse.conf when not root; we run
+# as root in this test container so it's not required, but set it anyway for parity.
+RUN echo "user_allow_other" >> /etc/fuse.conf
+
+ENTRYPOINT ["/usr/local/bin/litefs"]
+CMD ["mount", "-config", "/etc/litefs/litefs.yml"]

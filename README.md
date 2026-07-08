@@ -208,3 +208,80 @@ The AWS S3 secret key to use.
 ### `SENTRY_DSN` (optional)
 The [Sentry DSN](https://docs.sentry.io/concepts/key-terms/dsn-explainer/) to use. Sentry reporting will be
 disabled if unset.
+
+## E2E
+
+Two staged, real-binary end-to-end proofs live alongside the unit/integration
+suite (see `specs/e2e-fuse.md` for the full design). Neither is part of the
+default `go test ./...` (no build tag, no privileged FUSE requirement, no
+MinIO dependency) -- both are opt-in.
+
+### 1. API-level (no FUSE) -- `e2e/` package, build tag `e2e`
+
+Drives real `lfsb-server` + `lfsb` CLI/client binaries over HTTP against a
+real S3-compatible store (MinIO). Proves: a sequence of real LTX writes
+(via the "import" path) survive real wall-clock L1/L2 compaction, and both
+`restore --txid` and `restore --timestamp` PITR correctly to historical,
+integrity-checked, row-verified state. Also includes an automated regression
+for a confirmed defect (`TestE2E_TxidRestore_SilentStaleData_Defect`, see
+"Known issues" below).
+
+```bash
+# requires a reachable MinIO (e.g. docker-compose.test.yml's "minio" service);
+# run from inside its "runner" container so AWS_ENDPOINT_URL_S3=http://minio:9000
+# resolves, or point AWS_ENDPOINT_URL_S3 at any MinIO/S3 you have:
+LFSB_E2E=1 go test -tags e2e ./e2e/... -v -count=1 -timeout 20m
+
+# or via make:
+make e2e-api
+```
+
+Takes ~5-10 minutes (it waits for a real L2 compaction to measure PITR RPO).
+
+### 2. Full FUSE stack -- `docker/docker-compose.e2e.yml` + `scripts/e2e-fuse.sh`
+
+Brings up three real, independently-addressable services on one Docker
+network -- `minio`, `lfsb-server`, and a real `litefs` primary (the
+`blinston-zeno/litefs` v0.5.14 fork, static lease, `candidate:true`, FUSE
+mounted with `--device /dev/fuse --cap-add SYS_ADMIN`) -- wired exactly like
+`recon/current-setup.md`. Writes real SQLite transactions through the FUSE
+mount, verifies LTX objects land in MinIO, then PITR-restores by txid and by
+timestamp via the real `lfsb` CLI, asserting `PRAGMA integrity_check` and
+row-level content on the *FUSE-mounted* database each time. Tears the stack
+down (`down -v`) on exit.
+
+```bash
+./scripts/e2e-fuse.sh                  # full run (~6-9 min, incl. the L2 wait)
+LFSB_E2E_FAST=1 ./scripts/e2e-fuse.sh  # skip the ~5min L2/timestamp-restore leg
+LFSB_E2E_KEEP=1 ./scripts/e2e-fuse.sh  # leave the stack up afterwards (debugging)
+LITEFS_SRC=/path/to/litefs ./scripts/e2e-fuse.sh  # litefs fork checkout to build (linux/arm64, CGO, golang:1.23-bookworm)
+
+# or via make:
+make e2e-fuse
+make e2e-fuse-fast
+```
+
+Requires Docker with `/dev/fuse` + `SYS_ADMIN` support in the Linux VM
+(validated in the project's Docker Desktop VM).
+
+### Known issues surfaced by this E2E work
+
+- **`restore --txid <N>` is unreliable once L1 compaction has merged `N`'s
+  transaction into a multi-txn range** (L1 ticks every 10s and merges
+  whatever landed in that window -- routine in production, not an edge
+  case). Depending on exact timing this shows up as either a loud `ENOTXID`
+  or, worse, an HTTP-200 "successful" restore that silently returns an
+  *older* state than requested, with the response still claiming the
+  originally-requested TXID. This reproduces the previously-identified
+  **F-02 / "Restore D1"** defect (`CalcSnapshotPlan` under-restores across
+  compaction-level boundaries) end-to-end through the real FUSE/litefs/
+  lfsb-server/S3 pipeline, not just at the `store` unit-test level --
+  confirming it is a real, deployment-facing hazard for any operator running
+  `lfsb restore --txid` more than a few seconds after the target write.
+  Automated regression: `TestE2E_TxidRestore_SilentStaleData_Defect` in
+  `e2e/api_txid_restore_defect_test.go` (fails on purpose until Phase-4 fixes
+  the behavior).
+- Restore-by-**timestamp** does not have this hazard: it always resolves to
+  an exact compaction-file boundary by construction, so it's safe -- but is
+  unavailable until a db's first L2 file lands (measured ~4-5 min after the
+  first write in this environment; see `specs/e2e-fuse.md` E9).

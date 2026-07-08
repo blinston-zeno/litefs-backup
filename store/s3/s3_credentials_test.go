@@ -17,7 +17,6 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws/awserr"
 	lfsb "github.com/stephen/litefs-backup"
-	"github.com/stephen/litefs-backup/internal/testingutil"
 	"github.com/stephen/litefs-backup/store"
 	"github.com/stephen/litefs-backup/store/s3"
 )
@@ -181,9 +180,9 @@ func TestStorageClient_CredentialEnvE2E(t *testing.T) {
 		}
 	})
 
-	t.Run("NoRegion_DeferredFailure", func(t *testing.T) {
-		// FINDING (E2E twin of C12/K7): region omission is a *runtime*
-		// failure, not a *startup* failure - Open() boots green.
+	t.Run("NoRegion_FailsAtOpen", func(t *testing.T) {
+		// FIXED (E2E twin of C12/K7/S6): region omission is now caught at
+		// Open() (startup), not deferred to the first request.
 		registerCredCleanup(t, endpoint)
 		neutralizeAWSEnv(t)
 		t.Setenv("AWS_REGION", "")
@@ -191,19 +190,8 @@ func TestStorageClient_CredentialEnvE2E(t *testing.T) {
 		t.Setenv("AWS_SECRET_ACCESS_KEY", "minioadmin")
 
 		client := s3.NewStorageClient(&lfsb.Config{S3Bucket: Bucket, S3Endpoint: endpoint})
-		if err := client.Open(); err != nil {
-			t.Fatalf("Open() error = %v, want nil (boots green even without a region)", err)
-		}
-		defer func() { _ = client.Close() }()
-
-		p := store.NewStoragePath("cfgtest", "db", 1, 1000, 1000)
-		p.Metadata = store.StorageMetadata{PageSize: 512}
-		werr := client.WriteFile(context.Background(), p, strings.NewReader("x"))
-		if werr == nil {
-			t.Fatal("expected WriteFile to fail without a region, got nil")
-		}
-		if !strings.Contains(werr.Error(), "MissingRegion") {
-			t.Fatalf("error %v does not mention MissingRegion", werr)
+		if err := client.Open(); err == nil {
+			t.Fatal("expected Open() to fail fast without a region, got nil")
 		}
 	})
 
@@ -228,20 +216,20 @@ func TestStorageClient_CredentialEnvE2E(t *testing.T) {
 	})
 }
 
-// TestStorageClient_Open_NoRegion_OpenShouldFail is a RED/defect-exposing
-// test - the E2E twin of C12/K7 at the s3-client layer (see also
+// TestStorageClient_Open_NoRegion_OpenShouldFail is the E2E twin of C12/K7
+// at the s3-client layer (see also
 // store/s3/s3_internal_test.go TestStorageClient_Open_FailsFastWithoutCredentials
 // for the offline unit-level version).
 //
-// FINDING S6: Open() returns nil even with AWS_REGION unset; the real
-// failure only appears on the first S3 request. Once the fix lands (validate
-// region at startup), this test goes green and
-// NoRegion_DeferredFailure above must be updated/removed.
+// FIXED (S6): Open() now fails fast with AWS_REGION unset, instead of
+// booting green and only failing on the first S3 request. Kept unguarded
+// as a permanent regression guard; see also NoRegion_FailsAtOpen above
+// (TestStorageClient_CredentialEnvE2E), which pins the same fix via the
+// full env->Config->Open path.
 func TestStorageClient_Open_NoRegion_OpenShouldFail(t *testing.T) {
 	if !*integration {
 		t.Skip("integration tests not enabled, skipping")
 	}
-	testingutil.SkipUntilFixed(t, "S6: s3.StorageClient.Open() succeeds even with AWS_REGION unset; MissingRegion only fails at first request")
 
 	endpoint := os.Getenv("AWS_ENDPOINT_URL_S3")
 	registerCredCleanup(t, endpoint)

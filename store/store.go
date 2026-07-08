@@ -140,7 +140,10 @@ func (s *Store) Open(ctx context.Context) error {
 		return err
 	}
 
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
+	// Create the configured data directory itself (F-11: the sqlite
+	// metadata DB now lives INSIDE this directory, not its parent), so it
+	// lands on the durable mount the operator pointed LFSB_DATA_PATH at.
+	if err := os.MkdirAll(s.path, 0o755); err != nil {
 		return err
 	}
 
@@ -152,7 +155,16 @@ func (s *Store) Open(ctx context.Context) error {
 		return err
 	}
 
-	path := filepath.Join(filepath.Dir(s.path), "server.db")
+	path := filepath.Join(s.path, "server.db")
+
+	// F-11 migration: pre-fix deployments had their sqlite metadata DB at
+	// filepath.Dir(Path)/server.db - OUTSIDE the durable LFSB_DATA_PATH
+	// mount. If we find one there (and nothing at the new location yet),
+	// move it in so upgrading an existing deployment doesn't strand its
+	// metadata outside the mount or silently start a fresh empty db.
+	if err := migrateLegacyServerDB(filepath.Join(filepath.Dir(s.path), "server.db"), path); err != nil {
+		return err
+	}
 
 	db, err := sql.Open("lfsb-sqlite", path)
 	if err != nil {
@@ -195,6 +207,34 @@ func (s *Store) Open(ctx context.Context) error {
 		})()
 	}
 
+	return nil
+}
+
+// migrateLegacyServerDB moves a pre-F-11 metadata DB (and its WAL/SHM
+// sidecar files, since the db is opened in WAL mode) from oldPath to
+// newPath, best-effort. It is a no-op if newPath already exists (already
+// migrated, or a fresh install) or if oldPath does not exist.
+func migrateLegacyServerDB(oldPath, newPath string) error {
+	if oldPath == newPath {
+		return nil
+	}
+	if _, err := os.Stat(newPath); err == nil {
+		return nil // already at the new location
+	}
+	if _, err := os.Stat(oldPath); err != nil {
+		return nil // nothing to migrate
+	}
+
+	if err := os.Rename(oldPath, newPath); err != nil {
+		return fmt.Errorf("migrate legacy metadata db from %s to %s: %w", oldPath, newPath, err)
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if _, err := os.Stat(oldPath + suffix); err == nil {
+			if err := os.Rename(oldPath+suffix, newPath+suffix); err != nil {
+				return fmt.Errorf("migrate legacy metadata db sidecar %s: %w", oldPath+suffix, err)
+			}
+		}
+	}
 	return nil
 }
 

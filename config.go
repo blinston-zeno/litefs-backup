@@ -42,6 +42,16 @@ func ConfigFromEnv() (*Config, error) {
 		return nil, Errorf(ErrorTypeValidation, "EINVALIDCONFIG", "BUCKET_NAME must be set")
 	}
 
+	// AWS_REGION is documented as required (README.md) and is consumed
+	// directly by the AWS SDK's session/config resolution when the S3
+	// client opens - Config itself has no need to store it. Validate its
+	// presence here so a missing region fails fast at boot instead of
+	// surfacing minutes later as a "MissingRegion" error on the first S3
+	// request from a background compaction goroutine (C12).
+	if os.Getenv("AWS_REGION") == "" {
+		return nil, Errorf(ErrorTypeValidation, "EINVALIDCONFIG", "AWS_REGION must be set")
+	}
+
 	c.S3Endpoint = os.Getenv("AWS_ENDPOINT_URL_S3")
 
 	c.SentryDSN = os.Getenv("SENTRY_DSN")

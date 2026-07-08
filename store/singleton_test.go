@@ -26,11 +26,10 @@ import (
 // exactly the same remote directory.
 func newRawStore(tb testing.TB, sharedDir string) *store.Store {
 	tb.Helper()
-	// NOTE: Store.Open() places server.db at filepath.Dir(Path), not Path
-	// itself. testing.T.TempDir() calls within one test share a common
-	// parent, so two stores built from `tb.TempDir()` directly would
-	// silently share one sqlite database. Nest an extra path component so
-	// each store's server.db parent is unique.
+	// Nest an extra "data" path component under tb.TempDir() (harmless,
+	// kept for historical parity with other callers in this package -
+	// Store.Open() places server.db inside Path itself since F-11, so each
+	// tb.TempDir() call already gets its own unique server.db regardless).
 	s := store.NewStore(&lfsb.Config{Path: filepath.Join(tb.TempDir(), "data")})
 	s.CompactionEnabled = false
 	s.RemoteClient = NewFileStorageClient(sharedDir)

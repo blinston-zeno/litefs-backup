@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	lfsb "github.com/stephen/litefs-backup"
-	"github.com/stephen/litefs-backup/internal/testingutil"
 )
 
 // clearLfsbEnv unsets every env var ConfigFromEnv reads, so each subtest
@@ -16,14 +15,15 @@ import (
 func clearLfsbEnv(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{"LFSB_DATA_PATH", "LFSB_BIND", "BUCKET_NAME",
-		"AWS_ENDPOINT_URL_S3", "SENTRY_DSN"} {
+		"AWS_ENDPOINT_URL_S3", "SENTRY_DSN", "AWS_REGION"} {
 		t.Setenv(k, "")
 	}
 }
 
 // TestConfigFromEnv pins ConfigFromEnv's current (mostly-undocumented)
-// behavior: five env vars read, two required (blank == unset), no
-// trimming/validation of any value, and a fixed validation order.
+// behavior: six env vars read, three required (blank == unset; AWS_REGION
+// validated but not stored - see C12/TestConfigFromEnv_RequiresRegion), no
+// trimming/validation of any other value, and a fixed validation order.
 func TestConfigFromEnv(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
@@ -39,6 +39,7 @@ func TestConfigFromEnv(t *testing.T) {
 				"BUCKET_NAME":         "b",
 				"AWS_ENDPOINT_URL_S3": "http://minio:9000",
 				"SENTRY_DSN":          "https://k@sentry.example/1",
+				"AWS_REGION":          "us-east-1",
 			},
 			want: &lfsb.Config{
 				Path:       "/tmp/lfsb",
@@ -53,6 +54,7 @@ func TestConfigFromEnv(t *testing.T) {
 			env: map[string]string{
 				"LFSB_DATA_PATH": "/tmp/lfsb",
 				"BUCKET_NAME":    "b",
+				"AWS_REGION":     "us-east-1",
 			},
 			want: &lfsb.Config{
 				Path:       "/tmp/lfsb",
@@ -93,6 +95,17 @@ func TestConfigFromEnv(t *testing.T) {
 			wantErr: lfsb.Errorf(lfsb.ErrorTypeValidation, "EINVALIDCONFIG", "BUCKET_NAME must be set"),
 		},
 		{
+			// C12: AWS_REGION is validated at config time, after
+			// LFSB_DATA_PATH/BUCKET_NAME (see BothMissing_DataPathWinsOrder
+			// for that ordering pin) but before anything else is read.
+			name: "MissingRegion",
+			env: map[string]string{
+				"LFSB_DATA_PATH": "/tmp/lfsb",
+				"BUCKET_NAME":    "b",
+			},
+			wantErr: lfsb.Errorf(lfsb.ErrorTypeValidation, "EINVALIDCONFIG", "AWS_REGION must be set"),
+		},
+		{
 			// Pins the short-circuit validation order: LFSB_DATA_PATH is
 			// checked before BUCKET_NAME, so when both are missing the
 			// operator-visible error is about LFSB_DATA_PATH, not
@@ -108,6 +121,7 @@ func TestConfigFromEnv(t *testing.T) {
 				"LFSB_DATA_PATH": "/tmp/lfsb",
 				"BUCKET_NAME":    "b",
 				"LFSB_BIND":      "",
+				"AWS_REGION":     "us-east-1",
 			},
 			want: &lfsb.Config{
 				Path:     "/tmp/lfsb",
@@ -123,6 +137,7 @@ func TestConfigFromEnv(t *testing.T) {
 			env: map[string]string{
 				"LFSB_DATA_PATH": "   ",
 				"BUCKET_NAME":    "b",
+				"AWS_REGION":     "us-east-1",
 			},
 			want: &lfsb.Config{
 				Path:     "   ",
@@ -137,6 +152,7 @@ func TestConfigFromEnv(t *testing.T) {
 			env: map[string]string{
 				"LFSB_DATA_PATH": "/tmp/lfsb",
 				"BUCKET_NAME":    " my bucket ",
+				"AWS_REGION":     "us-east-1",
 			},
 			want: &lfsb.Config{
 				Path:     "/tmp/lfsb",
@@ -153,6 +169,7 @@ func TestConfigFromEnv(t *testing.T) {
 				"LFSB_DATA_PATH":      "/tmp/lfsb",
 				"BUCKET_NAME":         "b",
 				"AWS_ENDPOINT_URL_S3": "not a url",
+				"AWS_REGION":          "us-east-1",
 			},
 			want: &lfsb.Config{
 				Path:       "/tmp/lfsb",
@@ -195,19 +212,14 @@ func TestConfigFromEnv(t *testing.T) {
 	}
 }
 
-// TestConfigFromEnv_RequiresRegion is a RED/defect-exposing test.
+// TestConfigFromEnv_RequiresRegion pins the C12 fix.
 //
-// FINDING C12: the README documents AWS_REGION as "required"
-// (README.md:199) but ConfigFromEnv never reads or validates it — a missing
-// region is not caught at config/startup time. It only surfaces later as a
-// runtime "MissingRegion" failure on the first S3 request (see the E2E twin
-// TestStorageClient_CredentialEnvE2E/NoRegion_DeferredFailure and the
-// s3-client-level twin TestStorageClient_Open_FailsFastWithoutCredentials's
-// sibling in s3_internal_test.go). Severity: High — backups can silently
-// stop shipping after a green boot.
+// FIXED (C12): the README documents AWS_REGION as "required" (README.md:199)
+// and ConfigFromEnv now reads and validates it - a missing region is caught
+// at config/startup time instead of surfacing later as a runtime
+// "MissingRegion" failure on the first S3 request. Kept unguarded as a
+// permanent regression guard.
 func TestConfigFromEnv_RequiresRegion(t *testing.T) {
-	testingutil.SkipUntilFixed(t, "C12: AWS_REGION documented required but never validated by ConfigFromEnv")
-
 	clearLfsbEnv(t)
 	t.Setenv("LFSB_DATA_PATH", "/tmp/lfsb")
 	t.Setenv("BUCKET_NAME", "b")

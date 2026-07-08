@@ -992,6 +992,11 @@ func TestS3Metadata_Faults(t *testing.T) {
 
 // --- Group I: session/config surface ---
 
+// TestS3Open_CredentialSurface pins the K7 fix: Open() itself now resolves
+// credentials and fails fast when none are configured, instead of booting
+// green and only failing on the first real request (formerly asserted here
+// via a subsequent Clusters() call - see git history for the pre-fix
+// version of this test).
 func TestS3Open_CredentialSurface(t *testing.T) {
 	t.Setenv("AWS_ACCESS_KEY_ID", "")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "")
@@ -1007,13 +1012,9 @@ func TestS3Open_CredentialSurface(t *testing.T) {
 	proxy := newFaultProxy(t, nil)
 	client := s3.NewStorageClient(&lfsb.Config{S3Bucket: Bucket, S3Endpoint: proxy.URL()})
 
-	if err := client.Open(); err != nil {
-		t.Fatalf("Open() should succeed even with no credentials configured (lazy session construction): %s", err)
-	}
-
-	_, err := client.Clusters(context.Background())
+	err := client.Open()
 	if err == nil {
-		t.Fatal("expected an error from the missing-credentials request")
+		t.Fatal("expected Open() to fail fast with no credentials configured, got nil")
 	}
 	var awsErr awserr.Error
 	if !errors.As(err, &awsErr) || awsErr.Code() != "NoCredentialProviders" {

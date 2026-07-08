@@ -56,6 +56,25 @@ func (c *StorageClient) Open() (err error) {
 	if err != nil {
 		return err
 	}
+
+	// Fail fast if no AWS region is resolvable (env, shared config, etc.)
+	// rather than deferring to the first S3 request: session.NewSession
+	// never errors on a missing region by itself, so without this check a
+	// server boots green and only fails minutes later as an opaque
+	// "MissingRegion" error from inside a sentry.Recover'd background
+	// compaction goroutine (C12/S6).
+	if aws.StringValue(sess.Config.Region) == "" {
+		return lfsb.Errorf(lfsb.ErrorTypeValidation, "EMISSINGREGION", "AWS region not configured (set AWS_REGION)")
+	}
+
+	// Fail fast if no credentials are resolvable, rather than booting green
+	// and failing on the first backup write (K7). Wrapped with %w (not
+	// lfsb.Errorf, which would flatten it to a string) so callers can still
+	// errors.As() out the underlying awserr.Error (e.g. NoCredentialProviders).
+	if _, err := sess.Config.Credentials.Get(); err != nil {
+		return fmt.Errorf("resolve AWS credentials: %w", err)
+	}
+
 	c.svc = s3.New(sess)
 	c.uploader = s3manager.NewUploaderWithClient(c.svc)
 

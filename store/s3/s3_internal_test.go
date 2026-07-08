@@ -9,7 +9,6 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/awserr"
 	lfsb "github.com/stephen/litefs-backup"
-	"github.com/stephen/litefs-backup/internal/testingutil"
 )
 
 // neutralizeAWSEnv clears every AWS credential/config-related env var so
@@ -50,6 +49,8 @@ func TestStorageClient_Open_EndpointPathStyle(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			neutralizeAWSEnv(t)
 			t.Setenv("AWS_REGION", "us-east-1")
+			t.Setenv("AWS_ACCESS_KEY_ID", "id")
+			t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
 
 			c := NewStorageClient(&lfsb.Config{S3Bucket: "b", S3Endpoint: tt.endpoint})
 			if err := c.Open(); err != nil {
@@ -84,6 +85,8 @@ func TestStorageClient_Open_EndpointPathStyle(t *testing.T) {
 	t.Run("EnvEndpointIgnoredBySDK", func(t *testing.T) {
 		neutralizeAWSEnv(t)
 		t.Setenv("AWS_REGION", "us-east-1")
+		t.Setenv("AWS_ACCESS_KEY_ID", "id")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
 		t.Setenv("AWS_ENDPOINT_URL_S3", "http://sneaky:9000")
 
 		c := NewStorageClient(&lfsb.Config{S3Bucket: "b", S3Endpoint: ""})
@@ -105,6 +108,8 @@ func TestStorageClient_Open_EndpointPathStyle(t *testing.T) {
 	t.Run("UploaderSharesClient", func(t *testing.T) {
 		neutralizeAWSEnv(t)
 		t.Setenv("AWS_REGION", "us-east-1")
+		t.Setenv("AWS_ACCESS_KEY_ID", "id")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
 
 		c := NewStorageClient(&lfsb.Config{S3Bucket: "b", S3Endpoint: "http://minio.example:9000"})
 		if err := c.Open(); err != nil {
@@ -123,13 +128,16 @@ func TestStorageClient_Open_EndpointPathStyle(t *testing.T) {
 // TestStorageClient_Open_CredentialResolution is the unit-level half of the
 // credential-bug investigation (see spec §0.2). Each subtest is fully
 // offline: env/static providers never hit the network, and IMDS is disabled
-// by neutralizeAWSEnv.
+// by neutralizeAWSEnv. AWS_REGION is set on every subtest (a value Open()
+// now requires per C12/S6) so this test exercises credential resolution
+// specifically, independent of the region check.
 func TestStorageClient_Open_CredentialResolution(t *testing.T) {
 	for _, tt := range []struct {
 		name       string
 		env        map[string]string
 		wantErr    bool
 		wantErrTyp string // awserr code, if wantErr
+		openErr    bool   // if true, wantErrTyp is asserted against Open()'s own error (K7), not a post-Open Credentials.Get() call
 		wantKeyID  string
 		wantSecret string
 	}{
@@ -185,10 +193,15 @@ func TestStorageClient_Open_CredentialResolution(t *testing.T) {
 			wantSecret: "leg-secret",
 		},
 		{
+			// Since K7, Open() itself calls Credentials.Get() and fails
+			// fast, so this case is asserted inline below (openErrTyp)
+			// rather than via the post-Open() Credentials.Get() call the
+			// other cases use.
 			name:       "NoCreds_ChainExhausted",
 			env:        map[string]string{},
 			wantErr:    true,
 			wantErrTyp: "NoCredentialProviders",
+			openErr:    true,
 		},
 		{
 			// Empty string is skipped by both the SDK env provider and
@@ -206,12 +219,32 @@ func TestStorageClient_Open_CredentialResolution(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			neutralizeAWSEnv(t)
+			t.Setenv("AWS_REGION", "us-east-1")
 			for k, v := range tt.env {
 				t.Setenv(k, v)
 			}
 
 			c := NewStorageClient(&lfsb.Config{S3Bucket: "b", S3Endpoint: "http://127.0.0.1:1"})
-			if err := c.Open(); err != nil {
+			err := c.Open()
+
+			if tt.openErr {
+				// K7: with no credentials resolvable at all, Open() itself
+				// now fails - there is no c.svc to call Credentials.Get()
+				// on afterwards.
+				if err == nil {
+					t.Fatal("expected Open() error, got nil")
+				}
+				var awsErr awserr.Error
+				if !errors.As(err, &awsErr) {
+					t.Fatalf("error is not an awserr.Error: %v (%T)", err, err)
+				}
+				if awsErr.Code() != tt.wantErrTyp {
+					t.Fatalf("Code()=%q, want %q", awsErr.Code(), tt.wantErrTyp)
+				}
+				return
+			}
+
+			if err != nil {
 				t.Fatalf("Open() error = %v", err)
 			}
 
@@ -245,19 +278,15 @@ func TestStorageClient_Open_CredentialResolution(t *testing.T) {
 	}
 }
 
-// TestStorageClient_Open_FailsFastWithoutCredentials is a RED/defect-exposing
-// test.
+// TestStorageClient_Open_FailsFastWithoutCredentials pins the K7 fix.
 //
-// FINDING K7: s3.StorageClient.Open() only builds a session -
-// session.NewSession never errors for missing credentials or region - so a
-// server with NO credentials configured boots green and only fails minutes
-// later on the first S3 request, from inside a compaction goroutine (where
-// it can be swallowed by sentry.Recover). Phase-4 fix candidate: call
-// Credentials.Get() (and/or HeadBucket) inside Open() to fail fast.
-// Severity: High - same silent-no-backup shape as C12.
+// FIXED (K7): s3.StorageClient.Open() now calls Credentials.Get() itself
+// after building the session, so a server with NO credentials configured
+// fails immediately at Open() instead of booting green and only failing
+// minutes later on the first S3 request, from inside a compaction goroutine
+// (where it could be swallowed by sentry.Recover). Kept unguarded as a
+// permanent regression guard.
 func TestStorageClient_Open_FailsFastWithoutCredentials(t *testing.T) {
-	testingutil.SkipUntilFixed(t, "K7: s3.StorageClient.Open() never validates credentials, so it boots green with none configured")
-
 	neutralizeAWSEnv(t)
 	t.Setenv("AWS_REGION", "us-east-1")
 

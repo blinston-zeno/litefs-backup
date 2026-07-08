@@ -69,15 +69,19 @@ func waitHTTP(t *testing.T, url string, header http.Header, want int, timeout ti
 	t.Fatalf("timed out waiting for %s to return %d: last error: %v", url, want, lastErr)
 }
 
-// baseEnv sets up the common env for boot tests: clears the five
-// ConfigFromEnv vars, then sets a fresh data path (with an extra "data"
-// level so the parent-dir quirk in store.Store.Open is observable inside
-// the temp dir), a bucket, an endpoint (harmless - store.Open makes no S3
-// calls), and a fresh free port for LFSB_BIND.
+// baseEnv sets up the common env for boot tests: clears the ConfigFromEnv
+// vars plus the AWS region/credential env s3.StorageClient.Open() now
+// resolves+validates at startup (C12/K7/S6), then sets a fresh data path, a
+// bucket, an endpoint (harmless - store.Open makes no S3 calls), a
+// resolvable-but-fake region/credential pair (hermetic - no real S3/MinIO
+// traffic happens in this file's tests, but Open() must be able to resolve
+// SOME region and credentials to boot), and a fresh free port for LFSB_BIND.
 func baseEnv(t *testing.T) (addr string) {
 	t.Helper()
 	for _, k := range []string{"LFSB_DATA_PATH", "LFSB_BIND", "BUCKET_NAME",
-		"AWS_ENDPOINT_URL_S3", "SENTRY_DSN"} {
+		"AWS_ENDPOINT_URL_S3", "SENTRY_DSN", "AWS_REGION",
+		"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_PROFILE",
+		"AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE"} {
 		t.Setenv(k, "")
 	}
 	t.Setenv("LFSB_DATA_PATH", filepath.Join(t.TempDir(), "data", "lfsb"))
@@ -87,6 +91,12 @@ func baseEnv(t *testing.T) (addr string) {
 	} else {
 		t.Setenv("AWS_ENDPOINT_URL_S3", "http://minio:9000")
 	}
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_ACCESS_KEY_ID", "test-key")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test-secret")
+	// Keep credential resolution hermetic/fast regardless of the host: no
+	// IMDS fallback, no accidental ~/.aws leaking in.
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
 	addr = freePort(t)
 	t.Setenv("LFSB_BIND", addr)
 	return addr
@@ -189,16 +199,15 @@ func TestServerRun_DefaultBindConstant(t *testing.T) {
 	t.Skip("covered by TestConfigFromEnv (MinimalSet_Defaults/BlankBind_UsesDefault); not re-tested here to avoid binding :2200")
 }
 
-// TestServerRun_MetadataDBWrittenToParentOfDataPath pins the data-path
-// quirk documented in spec §0.4: Store.Open puts the sqlite metadata DB at
-// filepath.Join(filepath.Dir(config.Path), "server.db") - i.e. in the
-// PARENT of LFSB_DATA_PATH, not inside it.
+// TestServerRun_MetadataDBWrittenInsideDataPath pins the F-11 fix: Store.Open
+// now puts the sqlite metadata DB at filepath.Join(config.Path, "server.db")
+// - i.e. INSIDE LFSB_DATA_PATH, not its parent.
 //
-// FINDING: operators pointing LFSB_DATA_PATH at a mount root (e.g.
-// "/mnt/lfsb-data") get their sqlite metadata OUTSIDE the mount
-// ("/mnt/server.db"), silently unprotected/undurable. Documents a suspected
-// defect; product decision needed on whether to fix (Phase 4).
-func TestServerRun_MetadataDBWrittenToParentOfDataPath(t *testing.T) {
+// FIXED (F-11): operators pointing LFSB_DATA_PATH at a mount root (e.g.
+// "/mnt/lfsb-data") used to get their sqlite metadata OUTSIDE the mount
+// ("/mnt/server.db"), silently unprotected/undurable. Kept unguarded as a
+// permanent regression guard.
+func TestServerRun_MetadataDBWrittenInsideDataPath(t *testing.T) {
 	baseEnv(t)
 
 	cfg, err := lfsb.ConfigFromEnv()
@@ -212,12 +221,12 @@ func TestServerRun_MetadataDBWrittenToParentOfDataPath(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = srv.Close() })
 
-	parent := filepath.Dir(cfg.Path)
-	if _, err := os.Stat(filepath.Join(parent, "server.db")); err != nil {
-		t.Fatalf("expected metadata DB at %s: %v", filepath.Join(parent, "server.db"), err)
+	if _, err := os.Stat(filepath.Join(cfg.Path, "server.db")); err != nil {
+		t.Fatalf("expected metadata DB inside LFSB_DATA_PATH at %s: %v", filepath.Join(cfg.Path, "server.db"), err)
 	}
-	if _, err := os.Stat(filepath.Join(cfg.Path, "server.db")); !os.IsNotExist(err) {
-		t.Fatalf("expected NO metadata DB inside LFSB_DATA_PATH (%s), stat err = %v", cfg.Path, err)
+	parent := filepath.Dir(cfg.Path)
+	if _, err := os.Stat(filepath.Join(parent, "server.db")); !os.IsNotExist(err) {
+		t.Fatalf("expected NO metadata DB in the parent of LFSB_DATA_PATH (%s), stat err = %v", parent, err)
 	}
 }
 
@@ -320,10 +329,12 @@ func TestServerRun_PortConflict_SecondRunFailsFast(t *testing.T) {
 	waitHTTP(t, "http://"+addr+"/pos", http.Header{"Authorization": {"cluster cfgtest"}}, http.StatusOK, 5*time.Second)
 }
 
-// TestServerRun_DataPathNotWritable proves that, in contrast to the
-// deferred region/credential failures (C12/K7/S6), an unwritable data path
-// IS a fail-fast condition today: store.Store.Open's os.MkdirAll fails
-// synchronously and the error propagates out.
+// TestServerRun_DataPathNotWritable proves an unwritable data path is a
+// fail-fast condition: store.Store.Open's os.MkdirAll fails synchronously
+// and the error propagates out. (Region/credential resolution - C12/K7/S6 -
+// is now ALSO fail-fast, checked earlier in bootServer via
+// s3.StorageClient.Open(); baseEnv supplies valid values for both so this
+// test still exercises the data-path failure specifically.)
 func TestServerRun_DataPathNotWritable(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("running as root: file permission bits are not enforced, skipping")

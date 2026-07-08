@@ -223,6 +223,13 @@ func TestNewStorageClient(t *testing.T) {
 // A2
 func TestStorageClient_Open(t *testing.T) {
 	t.Run("NoEndpoint", func(t *testing.T) {
+		// Open() now resolves+validates region and credentials at startup
+		// (C12/K7/S6): set both hermetically so this stays a pure, offline,
+		// host-independent unit test.
+		t.Setenv("AWS_REGION", "us-east-1")
+		t.Setenv("AWS_ACCESS_KEY_ID", "id")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
+
 		client := s3.NewStorageClient(&lfsb.Config{S3Bucket: "bkt"})
 		if err := client.Open(); err != nil {
 			t.Fatalf("Open(): %s", err)

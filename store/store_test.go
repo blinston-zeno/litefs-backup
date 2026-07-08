@@ -279,8 +279,10 @@ func TestStore_WriteTx(t *testing.T) {
 		data, _ := io.ReadAll(b1.Extend(t, 10<<20))
 		r := bytes.NewReader(data[:len(data)-1]) // shave off last byte
 
-		if _, err := s.WriteTx(context.Background(), "bkt", "db", r, nil); err == nil || !errors.Is(err, io.ErrUnexpectedEOF) {
+		if _, err := s.WriteTx(context.Background(), "bkt", "db", r, nil); err == nil || !strings.Contains(err.Error(), io.ErrUnexpectedEOF.Error()) {
 			t.Fatalf("unexpected error: %s", err)
+		} else if got, want := lfsb.ErrorCode(err), "EBADLTX"; got != want {
+			t.Fatalf("code=%q, want %q", got, want)
 		}
 
 		// Ensure next transaction works fine after previous transaction expires.
@@ -397,14 +399,22 @@ func TestStore_WriteTx(t *testing.T) {
 
 	t.Run("ErrEmptyReader", func(t *testing.T) {
 		s := newOpenStore(t, t.TempDir())
-		if _, err := s.WriteTx(context.Background(), "bkt", "db", strings.NewReader(""), nil); err == nil || err.Error() != `decode header: EOF` {
+		_, err := s.WriteTx(context.Background(), "bkt", "db", strings.NewReader(""), nil)
+		if err == nil || !strings.Contains(err.Error(), "decode header: EOF") {
 			t.Fatalf("unexpected error: %v", err)
+		}
+		if got, want := lfsb.ErrorCode(err), "EBADLTX"; got != want {
+			t.Fatalf("code=%q, want %q", got, want)
 		}
 	})
 	t.Run("ErrBadHeader", func(t *testing.T) {
 		s := newOpenStore(t, t.TempDir())
-		if _, err := s.WriteTx(context.Background(), "bkt", "db", strings.NewReader(strings.Repeat("X", 100)), nil); err == nil || err.Error() != `decode header: unmarshal header: invalid LTX file` {
+		_, err := s.WriteTx(context.Background(), "bkt", "db", strings.NewReader(strings.Repeat("X", 100)), nil)
+		if err == nil || !strings.Contains(err.Error(), "decode header: unmarshal header: invalid LTX file") {
 			t.Fatalf("unexpected error: %v", err)
+		}
+		if got, want := lfsb.ErrorCode(err), "EBADLTX"; got != want {
+			t.Fatalf("code=%q, want %q", got, want)
 		}
 	})
 }

@@ -214,7 +214,7 @@ func (s *Store) WriteTx(ctx context.Context, cluster, database string, r io.Read
 
 	dec := ltx.NewDecoder(r)
 	if err := dec.DecodeHeader(); err != nil {
-		return ltx.Pos{}, fmt.Errorf("decode header: %w", err)
+		return ltx.Pos{}, lfsb.Errorf(lfsb.ErrorTypeValidation, "EBADLTX", "decode header: %s", err)
 	}
 	hdr := dec.Header()
 
@@ -235,7 +235,7 @@ func (s *Store) WriteTx(ctx context.Context, cluster, database string, r io.Read
 		if err := dec.DecodePage(&h, data); err == io.EOF {
 			break
 		} else if err != nil {
-			return ltx.Pos{}, fmt.Errorf("decode page: %w", err)
+			return ltx.Pos{}, lfsb.Errorf(lfsb.ErrorTypeValidation, "EBADLTX", "decode page: %s", err)
 		}
 
 		pages = append(pages, &WriteTxPage{
@@ -247,7 +247,7 @@ func (s *Store) WriteTx(ctx context.Context, cluster, database string, r io.Read
 	// Read trailer once we've finished with pages. We'll attach the post-apply
 	// checksum to indicate that this is the final write of the batch.
 	if err := dec.Close(); err != nil {
-		return ltx.Pos{}, fmt.Errorf("close ltx decoder: %w", err)
+		return ltx.Pos{}, lfsb.Errorf(lfsb.ErrorTypeValidation, "EBADLTX", "close ltx decoder: %s", err)
 	}
 	trailerPostApplyChecksum := dec.Trailer().PostApplyChecksum
 
@@ -545,7 +545,9 @@ func (s *Store) StoreDatabase(ctx context.Context, cluster, database string, sou
 	data := make([]byte, hdr.pageSize)
 	var postApplyChecksum ltx.Checksum
 	for pgno := uint32(1); pgno <= hdr.pageN; pgno++ {
-		if _, err := io.ReadFull(source, data); err != nil {
+		if _, err := io.ReadFull(source, data); err == io.ErrUnexpectedEOF || err == io.EOF {
+			return ltx.Pos{}, lfsb.Errorf(lfsb.ErrorTypeUnprocessable, "EBADHEADER", "truncated database body: read page %d: %s", pgno, err)
+		} else if err != nil {
 			return ltx.Pos{}, fmt.Errorf("read page %d: %w", pgno, err)
 		}
 
@@ -592,7 +594,7 @@ type sqliteDatabaseHeader struct {
 
 func readSQLiteDatabaseHeader(rd io.Reader) (ord io.Reader, hdr sqliteDatabaseHeader, err error) {
 	b := make([]byte, SQLITE_DATABASE_HEADER_SIZE)
-	if _, err := io.ReadFull(rd, b); err == io.ErrUnexpectedEOF {
+	if _, err := io.ReadFull(rd, b); err == io.ErrUnexpectedEOF || err == io.EOF {
 		return ord, hdr, lfsb.Errorf(lfsb.ErrorTypeUnprocessable, "EBADHEADER", "invalid database header")
 	} else if err != nil {
 		return ord, hdr, err

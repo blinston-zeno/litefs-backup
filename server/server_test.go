@@ -463,9 +463,6 @@ func TestServerRestore_ParamValidation(t *testing.T) {
 // same input. The dry-run and the real restore disagree on the *reason* the
 // operation is impossible, same class of bug as D2.
 func TestServerRestore_UnknownDatabaseRestoreCheckDisagrees(t *testing.T) {
-	testingutil.SkipUntilFixed(t, "D4: GET /db/restore/check?db=<unknown-db> returns 404 ENOTXID instead of "+
-		"404 ENODB (handleGetRestoreCheck never calls FindDBByName, unlike POST /db/restore)")
-
 	remote := newTestFileStorageClient(t)
 	baseURL, _ := newRestoreServer(t, remote)
 

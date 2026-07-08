@@ -116,13 +116,17 @@ func (s *Server) handleGetRestoreCheck(ctx context.Context, w http.ResponseWrite
 		path = foundPath
 		txID = path.MaxTXID
 	} else {
+		// Look up the database first so an unknown database 404s as ENODB,
+		// consistent with POST /db/restore, instead of falling through to
+		// CalcSnapshotPlan below and reporting the less specific ENOTXID.
+		db, dbErr := s.store.FindDBByName(ctx, cluster, name)
+		if dbErr != nil {
+			return dbErr
+		}
 		// Reject a txid ahead of the database's current position outright so
 		// this dry-run check agrees with the real restore (RestoreToTx makes
-		// the same comparison). Ignore a lookup failure here: an unknown db
-		// still 404s below via CalcSnapshotPlan (ENOTXID), preserving this
-		// endpoint's existing txid-path behavior of never checking db
-		// existence directly.
-		if db, dbErr := s.store.FindDBByName(ctx, cluster, name); dbErr == nil && txID > db.Pos().TXID {
+		// the same comparison).
+		if txID > db.Pos().TXID {
 			return lfsb.ErrTxNotAvailable
 		}
 

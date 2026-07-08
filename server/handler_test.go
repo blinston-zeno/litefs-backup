@@ -521,7 +521,6 @@ func TestPostTx(t *testing.T) {
 
 	t.Run("MalformedBody", func(t *testing.T) {
 		t.Run("Garbage", func(t *testing.T) {
-			testingutil.SkipUntilFixed(t, "XF-1: malformed LTX body on POST /db/tx returns 500 instead of 4xx")
 			ts := newTestServer(t)
 			garbage := make([]byte, 1024)
 			for i := range garbage {
@@ -534,7 +533,6 @@ func TestPostTx(t *testing.T) {
 		})
 
 		t.Run("Empty", func(t *testing.T) {
-			testingutil.SkipUntilFixed(t, "XF-1: malformed LTX body on POST /db/tx returns 500 instead of 4xx")
 			ts := newTestServer(t)
 			resp := ts.do(t, http.MethodPost, "/db/tx", url.Values{"db": {defaultDB}}, "cluster "+defaultCluster, bytes.NewReader(nil))
 			if resp.StatusCode < 400 || resp.StatusCode >= 500 {
@@ -543,7 +541,6 @@ func TestPostTx(t *testing.T) {
 		})
 
 		t.Run("TruncatedMidPage", func(t *testing.T) {
-			testingutil.SkipUntilFixed(t, "XF-1: malformed LTX body on POST /db/tx returns 500 instead of 4xx")
 			ts := newTestServer(t)
 			spec := &ltx.FileSpec{
 				Header: ltx.Header{Version: ltx.Version, PageSize: 512, Commit: 2, MinTXID: 1, MaxTXID: 1},
@@ -1106,14 +1103,14 @@ func TestRestoreCheck(t *testing.T) {
 
 	t.Run("UnknownDBByTXID", func(t *testing.T) {
 		ts := newTestServer(t)
-		// Documented inconsistency (D-note-2): this path skips FindDBByName,
-		// so an unknown db yields ENOTXID rather than ENODB.
+		// D4 fix: handleGetRestoreCheck now calls FindDBByName up front, so an
+		// unknown db 404s as ENODB, consistent with POST /db/restore.
 		resp := ts.do(t, http.MethodGet, "/db/restore/check", url.Values{"db": {"nope"}, "txid": {"0000000000000001"}}, "cluster "+defaultCluster, nil)
 		if got, want := resp.StatusCode, http.StatusNotFound; got != want {
 			t.Fatalf("status=%d, want %d", got, want)
 		}
 		code, _, _ := decodeErr(t, resp)
-		if got, want := code, "ENOTXID"; got != want {
+		if got, want := code, "ENODB"; got != want {
 			t.Fatalf("code=%q, want %q", got, want)
 		}
 	})
@@ -1605,7 +1602,6 @@ func TestPostUpload(t *testing.T) {
 	})
 
 	t.Run("EmptyBody", func(t *testing.T) {
-		testingutil.SkipUntilFixed(t, "XF-3: POST /db/upload with an empty body returns 500 instead of 422 EBADHEADER")
 		ts := newTestServer(t)
 		resp := ts.do(t, http.MethodPost, "/db/upload", url.Values{"db": {defaultDB}}, "cluster "+defaultCluster, bytes.NewReader(nil))
 		if got, want := resp.StatusCode, http.StatusUnprocessableEntity; got != want {
@@ -1618,7 +1614,6 @@ func TestPostUpload(t *testing.T) {
 	})
 
 	t.Run("TruncatedBody", func(t *testing.T) {
-		testingutil.SkipUntilFixed(t, "XF-4: POST /db/upload with a truncated body returns 500 instead of 4xx")
 		ts := newTestServer(t)
 		full := testingutil.MakeSQLiteDB(t, 512, 20)
 		truncated := full[:100+256]

@@ -8,7 +8,6 @@ import (
 
 	lfsb "github.com/stephen/litefs-backup"
 	"github.com/stephen/litefs-backup/httputil"
-	"github.com/stephen/litefs-backup/store"
 	"github.com/superfly/ltx"
 )
 
@@ -107,18 +106,14 @@ func (s *Server) handleGetRestoreCheck(ctx context.Context, w http.ResponseWrite
 		return lfsb.Errorf(lfsb.ErrorTypeValidation, "EBADINPUT", "'txid' or 'timestamp' required")
 	}
 
-	var path store.StoragePath
-	if !timestamp.IsZero() {
-		foundPath, err := s.store.FindStoragePathByTimestamp(ctx, cluster, name, timestamp)
-		if err != nil {
-			return err
-		}
-		path = foundPath
-		txID = path.MaxTXID
-	} else {
+	// txid restore: resolve the target local-first so this dry-run agrees with
+	// POST /db/restore, which serves exact txids from the local L0 window before
+	// consulting remote storage. Resolving remote-only here (the old behavior)
+	// would 404 a txid the real restore would happily serve locally (F-21).
+	if timestamp.IsZero() {
 		// Look up the database first so an unknown database 404s as ENODB,
-		// consistent with POST /db/restore, instead of falling through to
-		// CalcSnapshotPlan below and reporting the less specific ENOTXID.
+		// consistent with POST /db/restore, instead of falling through and
+		// reporting the less specific ENOTXID.
 		db, dbErr := s.store.FindDBByName(ctx, cluster, name)
 		if dbErr != nil {
 			return dbErr
@@ -130,27 +125,38 @@ func (s *Server) handleGetRestoreCheck(ctx context.Context, w http.ResponseWrite
 			return lfsb.ErrTxNotAvailable
 		}
 
-		paths, err := store.CalcSnapshotPlan(ctx, s.store.RemoteClient, cluster, name, txID)
+		// Resolve the restore target exactly as RestoreToTx would (local L0
+		// first, then the exact-landing remote plan). The resolved TXID is
+		// reported instead of the requested one so the response never certifies
+		// a restore point that differs from what would actually be restored.
+		resolvedTXID, ts, err := s.store.FindRestoreTargetByTXID(ctx, cluster, name, txID)
 		if err != nil {
 			return err
 		}
-		path = paths[len(paths)-1]
-		// Report the resolved TXID from the restore plan, not the requested
-		// one, so the response never certifies a restore point that differs
-		// from what would actually be restored.
-		txID = path.MaxTXID
+		// Attempt to write out the snapshot to verify this txid is restorable.
+		if err := s.store.WriteSnapshotTo(ctx, cluster, name, resolvedTXID, io.Discard); err != nil {
+			return err
+		}
+		return httputil.RenderResponse(w, getRestoreCheckResponse{TXID: resolvedTXID, Timestamp: ts})
 	}
 
+	// timestamp restore: resolve via remote storage timestamps, matching
+	// POST /db/restore (FindTXIDByTimestamp -> FindStoragePathByTimestamp).
+	path, err := s.store.FindStoragePathByTimestamp(ctx, cluster, name, timestamp)
+	if err != nil {
+		return err
+	}
 	if path.IsZero() {
 		return lfsb.ErrTxNotAvailable
 	}
+	txID = path.MaxTXID
 
 	md, err := s.store.RemoteClient.Metadata(ctx, path)
 	if err != nil {
 		return err
 	}
 
-	// Attempt to write out the snapshot to verify this timestamp/txid is ok.
+	// Attempt to write out the snapshot to verify this timestamp is ok.
 	if err := s.store.WriteSnapshotTo(ctx, cluster, name, txID, io.Discard); err != nil {
 		return err
 	}

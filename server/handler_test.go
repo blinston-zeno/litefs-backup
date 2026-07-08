@@ -1065,44 +1065,52 @@ func TestRestoreCheck(t *testing.T) {
 		}
 	})
 
-	t.Run("TXIDInsideL2Range", func(t *testing.T) {
+	t.Run("TXIDInsideL2RangeStillLocal", func(t *testing.T) {
 		ts := newTestServer(t)
 		restoreFixture(t, ts)
 
-		// txid=3 falls strictly inside the [3-4] L2 file's range -- it isn't
-		// a file boundary at any remote level, and the standalone
-		// lower-level file that used to cover txid=3 is gone once it's been
-		// compacted into that L2 file. No plan can land exactly on txid=3,
-		// so restore/check must reject it with ENOTXID rather than silently
-		// approving an earlier, understated restore point (formerly
-		// documented as D-note-5; fixed alongside the CalcSnapshotPlan
-		// exact-landing requirement).
-		resp := ts.do(t, http.MethodGet, "/db/restore/check", url.Values{"db": {defaultDB}, "txid": {"0000000000000003"}}, "cluster "+defaultCluster, nil)
-		if got, want := resp.StatusCode, http.StatusNotFound; got != want {
-			t.Fatalf("status=%d, want %d", got, want)
+		// txid=3 falls strictly inside the [3-4] L2 file's range, so no remote
+		// plan lands exactly on it. But this fixture never enforces L0
+		// retention, so the exact txid=3 txn is still held in the local L0
+		// store -- which is precisely what POST /db/restore serves it from.
+		// After the F-21 fix, restore/check resolves the target local-first
+		// (FindRestoreTargetByTXID), so it now agrees with the real restore and
+		// certifies txid=3 (200) instead of under-reporting ENOTXID.
+		txID, _, err := ts.client(defaultCluster).RestoreCheck(context.Background(), defaultDB, url.Values{"txid": {"0000000000000003"}})
+		if err != nil {
+			t.Fatalf("restore/check: %v", err)
 		}
-		code, _, _ := decodeErr(t, resp)
-		if got, want := code, "ENOTXID"; got != want {
-			t.Fatalf("code=%q, want %q", got, want)
+		if got, want := txID, ltx.TXID(3); got != want {
+			t.Fatalf("txID=%s, want %s", got, want)
+		}
+		// And the real restore must succeed for the same txid (F-21: check and
+		// restore agree).
+		if _, err := ts.client(defaultCluster).Restore(context.Background(), defaultDB, url.Values{"txid": {"0000000000000003"}}); err != nil {
+			t.Fatalf("restore: %v", err)
 		}
 	})
 
-	t.Run("NoRemoteFiles", func(t *testing.T) {
+	t.Run("NoRemoteFilesLocalFirst", func(t *testing.T) {
 		ts := newTestServer(t)
 		blob := testingutil.NewStatefulBlob(0, 512)
 		ts.mustWriteTx(t, defaultCluster, defaultDB, blob.Extend(t, 512))
 		ts.mustWriteTx(t, defaultCluster, defaultDB, blob.Extend(t, 1024))
 
-		// Documented inconsistency (D-note-1): restore/check is remote-only
-		// (CalcSnapshotPlan), so a fresh db with no L2 files 404s even though
-		// F-9 shows the actual restore succeeds locally.
-		resp := ts.do(t, http.MethodGet, "/db/restore/check", url.Values{"db": {defaultDB}, "txid": {"0000000000000001"}}, "cluster "+defaultCluster, nil)
-		if got, want := resp.StatusCode, http.StatusNotFound; got != want {
-			t.Fatalf("status=%d, want %d", got, want)
+		// F-21 regression pin: a fresh db with no remote L2 files at all. The
+		// old remote-only restore/check (CalcSnapshotPlan) 404'd here even
+		// though the real POST /db/restore serves the txid from local L0. After
+		// the fix restore/check resolves local-first, so it certifies txid=1
+		// (200) and agrees with the real restore.
+		txID, _, err := ts.client(defaultCluster).RestoreCheck(context.Background(), defaultDB, url.Values{"txid": {"0000000000000001"}})
+		if err != nil {
+			t.Fatalf("restore/check: %v", err)
 		}
-		code, _, _ := decodeErr(t, resp)
-		if got, want := code, "ENOTXID"; got != want {
-			t.Fatalf("code=%q, want %q", got, want)
+		if got, want := txID, ltx.TXID(1); got != want {
+			t.Fatalf("txID=%s, want %s", got, want)
+		}
+		// The real restore must also succeed for txid=1 (check == restore).
+		if _, err := ts.client(defaultCluster).Restore(context.Background(), defaultDB, url.Values{"txid": {"0000000000000001"}}); err != nil {
+			t.Fatalf("restore: %v", err)
 		}
 	})
 

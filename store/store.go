@@ -626,6 +626,49 @@ func (s *Store) RestoreToTx(ctx context.Context, cluster, database string, txID 
 	return newPos.TXID, nil
 }
 
+// FindRestoreTargetByTXID resolves the restore target for a txid restore using
+// the same local-first order as POST /db/restore (RestoreToTx -> WriteSnapshotTo):
+// an exact local txn in the L0 window is preferred, and only when the txid is
+// not held locally does it consult the remote compaction plan (which, per the
+// exact-landing rule in CalcSnapshotPlan, must land exactly on txID). It returns
+// the resolved TXID and its timestamp so the dry-run GET /db/restore/check never
+// 404s a txid the real restore would serve from local storage (F-21).
+func (s *Store) FindRestoreTargetByTXID(ctx context.Context, cluster, database string, txID ltx.TXID) (ltx.TXID, time.Time, error) {
+	// Local-first: does the local store hold an exact snapshot for txID? This
+	// mirrors WriteLocalSnapshotTo, the first thing RestoreToTx consults.
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	db, err := findDBByName(ctx, tx, cluster, database)
+	if err != nil {
+		_ = tx.Rollback()
+		return 0, time.Time{}, err
+	}
+	txn, txnErr := findTxnByMaxTXID(ctx, tx, db.ID, txID)
+	_ = tx.Rollback()
+	if txnErr == nil {
+		return txn.MaxTXID, txn.Timestamp, nil
+	}
+	if lfsb.ErrorCode(txnErr) != "ENOTXID" {
+		return 0, time.Time{}, txnErr
+	}
+
+	// Fall back to the remote compaction plan. CalcSnapshotPlan enforces the
+	// exact-landing rule (F-02), so this surfaces ENOTXID rather than resolving
+	// to a coarser, older boundary.
+	paths, err := CalcSnapshotPlan(ctx, s.RemoteClient, cluster, database, txID)
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	path := paths[len(paths)-1]
+	md, err := s.RemoteClient.Metadata(ctx, path)
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	return path.MaxTXID, md.Timestamp, nil
+}
+
 // StoreDatabase stores a SQLite database read from rd as a single LTX file on
 // top of any existing LTX files.
 func (s *Store) StoreDatabase(ctx context.Context, cluster, database string, source io.Reader) (ltx.Pos, error) {

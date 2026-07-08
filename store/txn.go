@@ -157,14 +157,25 @@ func findMaxTxnBeforeTimestamp(ctx context.Context, tx *sql.Tx, dbID int, timest
 func createTxn(ctx context.Context, tx DBTX, txn *Txn) error {
 	// Ensure there are no txns that overlap with the TXID range.
 	// This shouldn't happen but we should double check.
+	//
+	// J4-OverlapMiddle: besides catching an existing row whose own min_txid
+	// or max_txid falls inside the new [min,max] window (the two BETWEEN
+	// clauses), we also need to catch a new range that is strictly
+	// contained inside an existing wider range (e.g. new [7,8] inside
+	// existing [5,10]) -- that case touches neither of the existing row's
+	// own boundaries, so the BETWEEN clauses alone miss it.
 	var overlappingN int
 	if err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(*)
 		FROM txns
 		WHERE db_id = ?
-		  AND (min_txid BETWEEN ? AND ? OR max_txid BETWEEN ? AND ?)
+		  AND (
+		    min_txid BETWEEN ? AND ?
+		    OR max_txid BETWEEN ? AND ?
+		    OR (min_txid <= ? AND max_txid >= ?)
+		  )
 	`,
-		txn.DBID, txn.MinTXID, txn.MaxTXID, txn.MinTXID, txn.MaxTXID,
+		txn.DBID, txn.MinTXID, txn.MaxTXID, txn.MinTXID, txn.MaxTXID, txn.MinTXID, txn.MaxTXID,
 	).Scan(
 		&overlappingN,
 	); err != nil {

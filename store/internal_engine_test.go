@@ -306,18 +306,17 @@ func TestStoreEngine_Internal_FindMaxTxnBeforeTimestamp(t *testing.T) {
 }
 
 // TestStoreEngine_Internal_CreateTxn_OverlapGuard pins createTxn's overlap
-// guard (txn.go L133-149). This branch is unreachable through WriteTx
-// because the pos-contiguity check precedes createTxn, so white-box is the
-// only way to cover it.
+// guard (txn.go). This branch is unreachable through WriteTx because the
+// pos-contiguity check precedes createTxn, so white-box is the only way to
+// cover it.
 //
-// The "OverlapMiddle" case ([7,8] against an existing [5,10] row) is a
-// defect-exposing subtest, guarded by testingutil.SkipUntilFixed: the
-// guard's SQL only flags an overlap when an *existing* row's own min_txid or
-// max_txid falls within the new [min,max] window
-// (`min_txid BETWEEN ? AND ? OR max_txid BETWEEN ? AND ?`). A new range
-// strictly contained inside a wider existing range -- touching neither of
-// its boundaries -- is missed entirely, so createTxn silently accepts an
-// obviously-overlapping txn range.
+// The "OverlapMiddle" case ([7,8] against an existing [5,10] row) used to be
+// a defect-exposing subtest (J4-OverlapMiddle): the guard's SQL only flagged
+// an overlap when an *existing* row's own min_txid or max_txid fell within
+// the new [min,max] window (`min_txid BETWEEN ? AND ? OR max_txid BETWEEN ?
+// AND ?`), missing a new range strictly contained inside a wider existing
+// range (touching neither of its boundaries). Fixed by adding a containment
+// clause (`min_txid <= ? AND max_txid >= ?`) to the guard.
 func TestStoreEngine_Internal_CreateTxn_OverlapGuard(t *testing.T) {
 	s := newInternalStore(t)
 	dbID := seedInternalDB(t, s, "bkt", "db")
@@ -348,8 +347,7 @@ func TestStoreEngine_Internal_CreateTxn_OverlapGuard(t *testing.T) {
 		wantErrSub string
 		defect     string // non-empty: guarded RED, documents desired (not actual) behavior
 	}{
-		{name: "OverlapMiddle", minTXID: 7, maxTXID: 8, wantErrSub: "overlapping txid range",
-			defect: "J4-OverlapMiddle: createTxn's overlap guard misses a new txid range strictly contained inside an existing wider range (touches neither boundary)"},
+		{name: "OverlapMiddle", minTXID: 7, maxTXID: 8, wantErrSub: "overlapping txid range"},
 		{name: "OverlapMax", minTXID: 10, maxTXID: 12, wantErrSub: "overlapping txid range"},
 		{name: "OverlapMin", minTXID: 1, maxTXID: 5, wantErrSub: "overlapping txid range"},
 		{name: "AdjacentBelow", minTXID: 3, maxTXID: 4},

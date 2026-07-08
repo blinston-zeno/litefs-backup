@@ -373,8 +373,6 @@ func TestStoreEngine_WriteTx_ENOPREVPAGE(t *testing.T) {
 // first tx always has >=1 page, but it is a genuine inconsistency in the
 // XOR seeding.
 func TestStoreEngine_WriteTx_EmptyDatabaseCreate(t *testing.T) {
-	testingutil.SkipUntilFixed(t, "SE-A6: WriteTx rejects a legitimate empty-database-create LTX (Commit=0, MinTXID=1) with EBADCHECKSUM because insertPages never ORs ltx.ChecksumFlag when no page/truncation loop runs")
-
 	s := newOpenStore(t, t.TempDir())
 
 	pos, err := s.WriteTx(context.Background(), "bkt", "db", ltxSpecReader(t, &ltx.FileSpec{
@@ -514,8 +512,6 @@ func TestStoreEngine_WriteTx_PageBeyondCommitRejected(t *testing.T) {
 	}
 	postApply := xorChk(pos1.PostApplyChecksum, []pageChk{{1, dataA}}, []pageChk{{1, dataB}, {2, dataC}})
 	raw := writeRawLTX(t, hdr, pages, postApply)
-
-	testingutil.SkipUntilFixed(t, "SE-A8: WriteTx accepts a checksum-consistent LTX carrying a page beyond hdr.Commit (ltx.Decoder doesn't validate pgno<=Commit for non-snapshot files; insertPages only checks extension counts when Commit grows), permanently poisoning the checksum chain")
 
 	_, err := s.WriteTx(context.Background(), "bkt", "db", bytes.NewReader(raw), nil)
 	if err == nil {
@@ -1781,23 +1777,7 @@ func TestStoreEngine_StoreDatabase_Errors(t *testing.T) {
 		}
 	})
 
-	// TestStoreEngine_StoreDatabase_Errors/EmptyReader is a defect-exposing
-	// subtest.
-	//
-	// EXPECTED-FAIL(hardening): SE-G1
-	//
-	// readSQLiteDatabaseHeader only special-cases io.ErrUnexpectedEOF (a
-	// short-but-nonzero read); io.ReadFull on a *fully* empty reader
-	// returns plain io.EOF (stdlib: "the error is EOF only if no bytes were
-	// read"), which falls through to `return ord, hdr, err`, propagating
-	// unwrapped io.EOF instead of an EBADHEADER lfsb.Error. Confirmed via a
-	// standalone io.ReadFull(strings.NewReader(""), ...) check. Downstream,
-	// lfsb.ErrorCode() maps this to "EINTERNAL" -- an HTTP layer keyed off
-	// ErrorCode could surface a 500 instead of a 4xx for what is really a
-	// client input-validation problem.
 	t.Run("EmptyReader", func(t *testing.T) {
-		testingutil.SkipUntilFixed(t, "SE-G1: StoreDatabase on a fully empty reader returns unwrapped io.EOF (ErrorCode=EINTERNAL) instead of EBADHEADER, because readSQLiteDatabaseHeader only special-cases io.ErrUnexpectedEOF, not the plain io.EOF io.ReadFull returns when zero bytes are read")
-
 		s := newOpenStore(t, t.TempDir())
 		_, err := s.StoreDatabase(context.Background(), "bkt", "db", strings.NewReader(""))
 		if lfsb.ErrorCode(err) != "EBADHEADER" {

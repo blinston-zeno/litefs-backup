@@ -298,6 +298,18 @@ func insertPages(ctx context.Context, tx DBTX, db *DB, txn *Txn, dec *ltx.Decode
 		}
 		pgno := h.Pgno
 
+		// SE-A8: reject any page beyond the transaction's declared Commit
+		// size. ltx.Decoder doesn't validate pgno<=Commit for non-snapshot
+		// files, so without this check a checksum-consistent LTX carrying an
+		// out-of-bounds page would be accepted and permanently poison the
+		// checksum chain (later snapshot/restore recomputation only sums
+		// pages <=Commit and would never match again). Reject before any
+		// insert/checksum mutation so the enclosing transaction rolls back
+		// cleanly and pos is left unchanged.
+		if pgno > txn.Commit {
+			return 0, lfsb.Errorf(lfsb.ErrorTypeValidation, "EBADLTX", "page %d beyond commit %d", pgno, txn.Commit)
+		}
+
 		// Skip if previous version of the page is the same.
 		if pgno <= db.Commit {
 			if err := prevPageStmt.QueryRowContext(ctx, db.ID, pgno, db.TXID).Scan(&prevPageData); err == sql.ErrNoRows {
@@ -380,5 +392,12 @@ func insertPages(ctx context.Context, tx DBTX, db *DB, txn *Txn, dec *ltx.Decode
 		}
 	}
 
-	return postApplyChecksum, nil
+	// SE-A6: unconditionally OR in the checksum flag. For a 0-page
+	// empty-database-create tx (Commit=0, TXID=1) neither the page loop nor
+	// the truncation loop above runs, so postApplyChecksum is left as the
+	// bare (flagless) txn.PreApplyChecksum -- 0 for a first tx -- which
+	// would incorrectly fail WriteTx's checksum comparison against the
+	// flagged value in the LTX trailer. Every other path already ORs the
+	// flag in (lines above), so this is a no-op for them.
+	return ltx.ChecksumFlag | postApplyChecksum, nil
 }

@@ -862,14 +862,16 @@ func TestStoreEngine_WriteTx_TruncatedInput(t *testing.T) {
 		// Truncating right after the header leaves zero bytes for the page
 		// block. ltx.Decoder.DecodePage's very first read (the 4-byte page
 		// header) then hits a bare io.EOF (io.ReadFull: "error is EOF only
-		// if no bytes were read"), which WriteTx's loop treats as a normal
-		// end-of-pages signal (`err == io.EOF { break }`) rather than a
-		// truncation error -- the decoder's internal state is left at
-		// "page" instead of transitioning to "close" (which only happens
-		// via the zero-page-header end marker). So the actual, surfaced
-		// error comes from the subsequent dec.Close() state-mismatch check,
-		// not from a propagated io.EOF/io.ErrUnexpectedEOF.
-		{name: "HeaderOnly", cut: ltx.HeaderSize, errSubstr: "close ltx decoder"},
+		// if no bytes were read"), which insertPages's streaming loop treats
+		// as a normal end-of-pages signal (`err == io.EOF { break }`) rather
+		// than a truncation error. Because pages are now streamed and inserted
+		// directly (F1/F2), the header's Commit still claims a 256-page extend
+		// while zero pages were supplied, so the "extend without all pages"
+		// invariant (EMISSINGPAGES) fires and rejects the write before the
+		// trailing dec.Close() is ever reached. The truncation is still caught
+		// (no page is applied, no zombie db) -- just via a more precise,
+		// semantic check than the old decoder state-mismatch.
+		{name: "HeaderOnly", cut: ltx.HeaderSize, errSubstr: "database extend without all pages"},
 		{name: "MidPageData", cut: ltx.HeaderSize + ltx.PageHeaderSize + 100, errSubstr: "decode page"},
 		{name: "MissingTrailer", cut: len(data) - ltx.TrailerSize, errSubstr: "close ltx decoder"},
 	}

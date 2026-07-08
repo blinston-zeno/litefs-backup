@@ -1,6 +1,7 @@
 package s3
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -370,6 +371,79 @@ func (c *StorageClient) WriteFile(ctx context.Context, path store.StoragePath, r
 // Returns an iterator over a given database's compaction level.
 func (c *StorageClient) Iterator(ctx context.Context, cluster, database string, level int) (store.StoragePathIterator, error) {
 	return newStoragePathIterator(ctx, c, cluster, database, level)
+}
+
+// PutIfAbsent atomically creates an object at key with the given contents,
+// succeeding only if no object currently exists there yet (S3's
+// If-None-Match: "*" conditional-create, also supported by MinIO). Returns
+// an *lfsb.Error (ErrorTypeConflict, lfsb.ELEASE) if an object already
+// exists at key. key is an arbitrary raw path (e.g. the singleton lease
+// key), NOT a StoragePath.
+func (c *StorageClient) PutIfAbsent(ctx context.Context, key string, data []byte) error {
+	_, err := c.svc.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:      aws.String(c.bucket),
+		Key:         aws.String(key),
+		Body:        bytes.NewReader(data),
+		IfNoneMatch: aws.String("*"),
+	})
+	if err != nil {
+		if isPreconditionFailed(err) {
+			return lfsb.Errorf(lfsb.ErrorTypeConflict, lfsb.ELEASE, "object already exists: %s", key)
+		}
+		return err
+	}
+	return nil
+}
+
+// isPreconditionFailed reports whether err is S3's response to a failed
+// If-None-Match/If-Match conditional request (HTTP 412).
+func isPreconditionFailed(err error) bool {
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) && apiErr.ErrorCode() == "PreconditionFailed" {
+		return true
+	}
+	// Belt-and-braces for S3-compatible providers that report a 412 without
+	// a modeled error type (see mapNotFound's equivalent fallback for 404).
+	var re *awshttp.ResponseError
+	return errors.As(err, &re) && re.HTTPStatusCode() == http.StatusPreconditionFailed
+}
+
+// GetObject reads the raw bytes of the object at key (an arbitrary raw path,
+// NOT a StoragePath). Returns os.ErrNotExist if key doesn't exist.
+func (c *StorageClient) GetObject(ctx context.Context, key string) ([]byte, error) {
+	out, err := c.svc.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(c.bucket),
+		Key:    aws.String(key),
+	})
+	if err != nil {
+		return nil, mapNotFound(err)
+	}
+	defer func() { _ = out.Body.Close() }()
+	return io.ReadAll(out.Body)
+}
+
+// PutObject unconditionally creates or overwrites the object at key (an
+// arbitrary raw path, NOT a StoragePath).
+func (c *StorageClient) PutObject(ctx context.Context, key string, data []byte) error {
+	_, err := c.svc.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(c.bucket),
+		Key:    aws.String(key),
+		Body:   bytes.NewReader(data),
+	})
+	return err
+}
+
+// DeleteObject removes the object at key (an arbitrary raw path, NOT a
+// StoragePath), if present; a no-op if it doesn't exist.
+func (c *StorageClient) DeleteObject(ctx context.Context, key string) error {
+	_, err := c.svc.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket: aws.String(c.bucket),
+		Key:    aws.String(key),
+	})
+	if err != nil && !errors.Is(mapNotFound(err), os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // DeleteFiles removes a list of paths from the cluster.

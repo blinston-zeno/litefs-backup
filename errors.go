@@ -76,6 +76,13 @@ const (
 	EPARTIALCOMPACTION = "EPARTIALCOMPACTION"
 	EAUTHREQUIRED      = "EAUTHREQUIRED"
 	EBADTOKEN          = "EBADTOKEN"
+
+	// ELEASE is returned when an operation against shared remote storage
+	// (a conditional-create used to coordinate the bucket-scoped singleton
+	// lease, or a compaction/retention write gated on holding it) cannot
+	// proceed because another Store already holds -- or this Store no
+	// longer holds -- that lease. See store/lease.go.
+	ELEASE = "ELEASE"
 )
 
 var (

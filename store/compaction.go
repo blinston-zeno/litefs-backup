@@ -146,6 +146,13 @@ func (s *Store) CompactDBToLevel(ctx context.Context, tx *sql.Tx, cluster, datab
 		return StoragePath{}, lfsb.ErrCompactionLevelTooHigh
 	}
 
+	// D4/D6: refuse to publish a compaction (or, as its side effect, prune
+	// retention-eligible files) to the shared remote bucket unless we
+	// currently hold its singleton lease -- see checkLease.
+	if err := s.checkLease(ctx); err != nil {
+		return StoragePath{}, err
+	}
+
 	switch dstLevel {
 	case 1:
 		return s.compactDBToL1(ctx, tx, cluster, database)

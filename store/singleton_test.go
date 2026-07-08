@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -238,33 +237,30 @@ func TestConcurrency_DropDBVsWriteTx_NoResurrection(t *testing.T) {
 // Suite E - singleton assumption (two servers, one bucket / one volume)
 // ---------------------------------------------------------------------------
 
+// TestDefect_TwoStoresOneBucket_DivergentLineagesCorruptLevel exercises D4:
+// two *Store instances with distinct data paths (newRawStore) sharing one
+// remote bucket used to interleave/clobber each other's compactions under
+// identical remote keys, since the local flock (acquireSingletonLock) only
+// protects a single data path.
+//
+// Fixed by the bucket-scoped singleton lease (store/lease.go): sA opens
+// first and wins the lease the moment it first compacts; sB, sharing the
+// same bucket, never holds it and so is refused (ELEASE) before it can ever
+// call RemoteClient.WriteFile -- deterministically, whether or not the two
+// stores' attempts are made to race head-on. sA's lineage and restorability
+// are therefore never touched by sB, in contrast to the old assertion (that
+// sB's write would corrupt/clobber sA's).
 func TestDefect_TwoStoresOneBucket_DivergentLineagesCorruptLevel(t *testing.T) {
-	testingutil.SkipUntilFixed(t, "D4: no singleton fencing for a bucket; WriteFile is a blind PUT (s3.go, FileStorageClient rename), so two Stores sharing one bucket interleave incompatible lineages under identical keys")
-
-	runCase := func(t *testing.T, interleaved bool) {
+	runCase := func(t *testing.T, raceCompactions bool) {
 		sharedDir := t.TempDir()
 		ctx := context.Background()
 
 		sA := newRawStore(t, sharedDir)
 		sB := newRawStore(t, sharedDir)
 
-		var hcA, hcB *hookClient
-		if interleaved {
-			// Wrap both stores' remote clients so we can force their
-			// per-level compactions to actually race: each barrier below
-			// releases only once BOTH sides have reached their WriteFile
-			// call for that level, guaranteeing both computed their
-			// (colliding) target key from the same pre-write remote state.
-			hcA = newHookClient(NewFileStorageClient(sharedDir))
-			hcB = newHookClient(NewFileStorageClient(sharedDir))
-			sA.RemoteClient = hcA
-			sB.RemoteClient = hcB
-		}
-
 		blobA := testingutil.NewStatefulBlob(1, 512)
 		blobB := testingutil.NewStatefulBlob(2, 512)
 		histA := newPosHistory()
-		histB := newPosHistory()
 
 		for i := 0; i < 4; i++ {
 			pos, err := sA.WriteTx(ctx, "bkt", "db", blobA.Extend(t, int64(i+1)*512), nil)
@@ -273,121 +269,94 @@ func TestDefect_TwoStoresOneBucket_DivergentLineagesCorruptLevel(t *testing.T) {
 			}
 			histA.record(pos)
 
-			pos, err = sB.WriteTx(ctx, "bkt", "db", blobB.Extend(t, int64(i+1)*512), nil)
-			if err != nil {
+			// sB's own local writes are unaffected by the bucket lease (they
+			// never touch RemoteClient directly) -- only its later attempt to
+			// actually publish/prune the SHARED bucket must be refused.
+			if _, err := sB.WriteTx(ctx, "bkt", "db", blobB.Extend(t, int64(i+1)*512), nil); err != nil {
 				t.Fatal(err)
 			}
-			histB.record(pos)
 		}
 
-		if interleaved {
-			// Run each level's compaction for A and B truly concurrently (as
-			// two goroutines) so their read-remote-state / write-remote-file
-			// steps can actually race -- calling them back-to-back in program
-			// order (as in the "Sequential" case below) never overlaps, so
-			// the second store's minTXID computation always observes the
-			// first's already-uploaded file and safely no-ops (ENOCOMPACTION)
-			// instead of colliding.
-			for lvl := 1; lvl <= 2; lvl++ {
-				// Both sides block right before their WriteFile call (i.e.
-				// after they've already read the -- identical, stale --
-				// remote state and computed the same target key). Once both
-				// have arrived, release A and let it finish its write
-				// completely, THEN release B, so B deterministically
-				// overwrites A's file (last-writer-wins) rather than leaving
-				// the outcome to OS scheduling luck.
-				atA := make(chan struct{})
-				atB := make(chan struct{})
-				releaseA := make(chan struct{})
-				releaseB := make(chan struct{})
-				var onceA, onceB sync.Once
+		compactB := func(lvl int) error {
+			var err error
+			sB.WithTestTx(t, func(tx *sql.Tx) {
+				_, err = sB.CompactDBToLevel(ctx, tx, "bkt", "db", lvl)
+			})
+			return err
+		}
 
-				hcA.setBeforeWriteFile(func(p store.StoragePath) {
-					if p.Level == lvl {
-						onceA.Do(func() {
-							close(atA)
-							<-releaseA
-						})
-					}
-				})
-				hcB.setBeforeWriteFile(func(p store.StoragePath) {
-					if p.Level == lvl {
-						onceB.Do(func() {
-							close(atB)
-							<-releaseB
-						})
-					}
-				})
+		if raceCompactions {
+			// Establish sA as the lease holder first -- a real deployment's
+			// active writer would already hold it long before a second
+			// instance ever points at the same bucket -- then race a further
+			// compaction round against sB's doomed attempt head-on, so the
+			// check is proven to hold up even when both stores hit it at the
+			// exact same instant, not just when sA has a comfortable head
+			// start on the very first attempt (which one of them acquires
+			// the never-yet-claimed lease is otherwise an inherent, and
+			// uninteresting, race).
+			compactUpToLevel(t, sA, "bkt", "db", 1)
 
-				doneA := make(chan struct{})
-				doneB := make(chan struct{})
-				go func() {
-					defer close(doneA)
-					sA.WithTestTx(t, func(tx *sql.Tx) {
-						if _, err := sA.CompactDBToLevel(ctx, tx, "bkt", "db", lvl); err != nil && lfsb.ErrorCode(err) != lfsb.ENOCOMPACTION {
-							t.Errorf("sA compact L%d: %s", lvl, err)
-						}
-					})
-				}()
-				go func() {
-					defer close(doneB)
-					sB.WithTestTx(t, func(tx *sql.Tx) {
-						if _, err := sB.CompactDBToLevel(ctx, tx, "bkt", "db", lvl); err != nil && lfsb.ErrorCode(err) != lfsb.ENOCOMPACTION {
-							t.Errorf("sB compact L%d: %s", lvl, err)
-						}
-					})
-				}()
-
-				<-atA
-				<-atB
-				close(releaseA)
-				<-doneA // A's write (and whole compaction tx) fully lands first.
-				close(releaseB)
-				<-doneB // B's write overwrites A's file, deterministically.
+			var wg sync.WaitGroup
+			wg.Add(2)
+			var errB error
+			go func() {
+				defer wg.Done()
+				compactUpToLevel(t, sA, "bkt", "db", 2)
+			}()
+			go func() {
+				defer wg.Done()
+				errB = compactB(1)
+			}()
+			wg.Wait()
+			if lfsb.ErrorCode(errB) != lfsb.ELEASE {
+				t.Fatalf("[D4] sB compact L1 raced against sA: err=%v, want ELEASE", errB)
 			}
 		} else {
 			compactUpToLevel(t, sA, "bkt", "db", 2)
-			compactUpToLevel(t, sB, "bkt", "db", 2)
 		}
 
+		// However/whenever sB tries, every level is refused -- it never
+		// becomes the lease holder just because sA finished first.
+		for _, lvl := range []int{1, 2} {
+			if err := compactB(lvl); lfsb.ErrorCode(err) != lfsb.ELEASE {
+				t.Fatalf("[D4] sB compact L%d: err=%v, want ELEASE (lease held by sA)", lvl, err)
+			}
+		}
+
+		// The shared bucket contains ONLY sA's lineage: a fresh third store's
+		// snapshot must verify and match sA's checksum exactly -- never a
+		// hybrid, and never sB's.
 		third := newRawStore(t, sharedDir)
 		var buf bytes.Buffer
-		err := third.WriteRemoteSnapshotTo(ctx, "bkt", "db", 4, &buf)
-		if err == nil {
-			dec := ltx.NewDecoder(bytes.NewReader(buf.Bytes()))
-			if verr := dec.Verify(); verr != nil {
-				t.Fatalf("[D4] a fresh third store's snapshot does not verify (mixed lineage): %s", verr)
-			}
-			got := dec.Trailer().PostApplyChecksum
-			wantA, _ := histA.checksum(4)
-			wantB, _ := histB.checksum(4)
-			if got != wantA && got != wantB {
-				t.Fatalf("[D4] third store's snapshot checksum %016x matches neither A (%016x) nor B (%016x) -- hybrid lineage", got, wantA, wantB)
-			}
-		} else {
-			t.Logf("[D4] third store's snapshot failed outright (mixed-lineage checksum-chain break): %s", err)
+		if err := third.WriteRemoteSnapshotTo(ctx, "bkt", "db", 4, &buf); err != nil {
+			t.Fatalf("[D4] third store's snapshot: %s", err)
+		}
+		dec := ltx.NewDecoder(bytes.NewReader(buf.Bytes()))
+		if err := dec.Verify(); err != nil {
+			t.Fatalf("[D4] third store's snapshot does not verify: %s", err)
+		}
+		wantA, _ := histA.checksum(4)
+		if got := dec.Trailer().PostApplyChecksum; got != wantA {
+			t.Fatalf("[D4] third store's snapshot checksum=%016x, want sA's %016x", got, wantA)
 		}
 
-		// Even a "clean" full overwrite must not silently break the loser's own
-		// ability to restore its own lineage from the (now shared, clobbered)
-		// bucket -- assert via the remote path specifically (sA's local sqlite
-		// still has its own data untouched and would otherwise mask this).
+		// sA's own restorability from the shared bucket is untouched by sB.
 		var bufA bytes.Buffer
 		if err := sA.WriteRemoteSnapshotTo(ctx, "bkt", "db", 4, &bufA); err != nil {
-			t.Fatalf("[D4] sA cannot restore its own lineage from the now-shared bucket: %s", err)
+			t.Fatalf("[D4] sA cannot restore its own lineage from the shared bucket: %s", err)
 		}
 		decA := ltx.NewDecoder(bytes.NewReader(bufA.Bytes()))
 		if err := decA.Verify(); err != nil {
 			t.Fatalf("[D4] sA's remote snapshot does not verify: %s", err)
 		}
-		wantA, _ := histA.checksum(4)
 		if got := decA.Trailer().PostApplyChecksum; got != wantA {
 			t.Fatalf("[D4] sA's remote snapshot checksum=%016x, want %016x (own lineage clobbered by peer store)", got, wantA)
 		}
 	}
 
 	t.Run("Sequential", func(t *testing.T) { runCase(t, false) })
-	t.Run("Interleaved", func(t *testing.T) { runCase(t, true) })
+	t.Run("Concurrent", func(t *testing.T) { runCase(t, true) })
 }
 
 func TestDefect_SecondServerFreshLocalState_CompactionLivelock(t *testing.T) {
@@ -411,6 +380,16 @@ func TestDefect_SecondServerFreshLocalState_CompactionLivelock(t *testing.T) {
 
 	var snap bytes.Buffer
 	if err := a.WriteSnapshotTo(ctx, "bkt", "db", 12, &snap); err != nil {
+		t.Fatal(err)
+	}
+
+	// This test models a genuine failover -- a fresh instance (b) taking
+	// over the SAME bucket once the old primary (a) is actually gone, not a
+	// second live writer racing it (that's D4/D6, guarded by the bucket
+	// lease; see lease.go). Close a first so it releases the lease, exactly
+	// as a real shutdown would, rather than leaving it held (and renewed)
+	// out from under b.
+	if err := a.Close(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -448,13 +427,23 @@ func TestDefect_SecondServerFreshLocalState_CompactionLivelock(t *testing.T) {
 	assertLevelInvariants(t, b.RemoteClient, "bkt", "db", 13)
 }
 
+// TestDefect_TwoStoresOneBucket_RetentionDeletesPeerFiles exercises D6: an
+// uncoordinated peer's retention horizon deleting files another instance's
+// restore plan still needs, because EnforceRemoteRetention (like WriteFile)
+// had no bucket-wide fencing -- only the same local-data-path flock as D4,
+// which doesn't help two distinct data paths sharing one bucket.
+//
+// Fixed by the same bucket-scoped singleton lease as D4 (checkLease is the
+// very first thing CompactDBToLevel's dispatcher does, and
+// EnforceRemoteRetention is only ever reached through it): b, sharing sA's
+// bucket but never holding its lease, is refused (ELEASE) before its own
+// compaction+retention pass ever gets a chance to run -- let alone prune a
+// file a's own restorability still depends on.
 func TestDefect_TwoStoresOneBucket_RetentionDeletesPeerFiles(t *testing.T) {
-	testingutil.SkipUntilFixed(t, "D6: a peer's retention horizon is applied without coordination and deletes files another instance's restore plans still need (retention.go EnforceRemoteRetention)")
-
 	sharedDir := t.TempDir()
 	ctx := context.Background()
 
-	a := newRawStore(t, sharedDir)
+	a := newRawStore(t, sharedDir) // opens first -> wins the bucket lease
 	a.Levels[1].Retention = time.Nanosecond
 
 	blob := testingutil.NewStatefulBlob(1, 512)
@@ -480,25 +469,50 @@ func TestDefect_TwoStoresOneBucket_RetentionDeletesPeerFiles(t *testing.T) {
 		}
 	})
 
-	// Compact both L1 files into L2; EnforceRemoteRetention (1ns) deletes both
-	// source L1 files (1-2, 3-4).
+	// b, sharing the same bucket, never becomes a legitimate writer: its own
+	// compaction+retention pass (also armed with a 1ns retention -- exactly
+	// the "uncoordinated peer's retention horizon" from the defect's
+	// description) must be refused outright rather than racing a's.
+	b := newRawStore(t, sharedDir)
+	b.Levels[1].Retention = time.Nanosecond
+	blobB := testingutil.NewStatefulBlob(99, 512)
+	for i := 0; i < 4; i++ {
+		if _, err := b.WriteTx(ctx, "bkt", "db", blobB.Extend(t, int64(i+1)*512), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b.WithTestTx(t, func(tx *sql.Tx) {
+		if _, err := b.CompactDBToLevel(ctx, tx, "bkt", "db", 1); lfsb.ErrorCode(err) != lfsb.ELEASE {
+			t.Fatalf("[D6] b compact L1 without the bucket lease: err=%v, want ELEASE", err)
+		}
+	})
+
+	// a's own L1 -> L2 compaction proceeds uncontested and prunes its own
+	// superseded L1 sources per its retention policy -- legitimate, since a
+	// is (and remains) the lease holder throughout.
 	a.WithTestTx(t, func(tx *sql.Tx) {
 		if _, err := a.CompactDBToLevel(ctx, tx, "bkt", "db", 2); err != nil && lfsb.ErrorCode(err) != lfsb.ENOCOMPACTION {
 			t.Fatal(err)
 		}
 	})
 
-	var snap bytes.Buffer
-	if err := a.WriteSnapshotTo(ctx, "bkt", "db", 4, &snap); err != nil {
-		t.Fatal(err)
-	}
-	b := newRawStore(t, sharedDir)
-	if _, err := b.WriteTx(ctx, "bkt", "db", bytes.NewReader(snap.Bytes()), nil); err != nil {
-		t.Fatal(err)
-	}
+	// b, still lease-less, is refused at L2 too -- its retention policy never
+	// gets a chance to touch a's files.
+	b.WithTestTx(t, func(tx *sql.Tx) {
+		if _, err := b.CompactDBToLevel(ctx, tx, "bkt", "db", 2); lfsb.ErrorCode(err) != lfsb.ELEASE {
+			t.Fatalf("[D6] b compact L2 without the bucket lease: err=%v, want ELEASE", err)
+		}
+	})
 
-	if err := b.WriteRemoteSnapshotTo(ctx, "bkt", "db", 2, io.Discard); err != nil {
-		t.Fatalf("[D6] txid 2 was L2-aligned and restorable before A's peer retention pass, now: %s", err)
+	// a's own lineage remains fully restorable from the shared bucket,
+	// undisturbed by b.
+	var buf bytes.Buffer
+	if err := a.WriteRemoteSnapshotTo(ctx, "bkt", "db", 4, &buf); err != nil {
+		t.Fatalf("[D6] a cannot restore its own lineage from the shared bucket: %s", err)
+	}
+	dec := ltx.NewDecoder(bytes.NewReader(buf.Bytes()))
+	if err := dec.Verify(); err != nil {
+		t.Fatalf("[D6] a's remote snapshot does not verify: %s", err)
 	}
 }
 

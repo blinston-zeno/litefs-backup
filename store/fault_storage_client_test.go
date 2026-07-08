@@ -161,6 +161,26 @@ func (c *FaultStorageClient) Iterator(ctx context.Context, cluster, database str
 	return c.Inner.Iterator(ctx, cluster, database, level)
 }
 
+// PutIfAbsent, GetObject, PutObject, and DeleteObject (the bucket-scoped
+// singleton lease's primitives; see store/lease.go) pass straight through to
+// Inner -- no test in this suite injects lease-specific faults.
+
+func (c *FaultStorageClient) PutIfAbsent(ctx context.Context, key string, data []byte) error {
+	return c.Inner.PutIfAbsent(ctx, key, data)
+}
+
+func (c *FaultStorageClient) GetObject(ctx context.Context, key string) ([]byte, error) {
+	return c.Inner.GetObject(ctx, key)
+}
+
+func (c *FaultStorageClient) PutObject(ctx context.Context, key string, data []byte) error {
+	return c.Inner.PutObject(ctx, key, data)
+}
+
+func (c *FaultStorageClient) DeleteObject(ctx context.Context, key string) error {
+	return c.Inner.DeleteObject(ctx, key)
+}
+
 // countingReadCloser increments FaultStorageClient.CloseCount on Close, so
 // tests can assert OpenCount == CloseCount (no fd leak).
 type countingReadCloser struct {

@@ -131,6 +131,13 @@ func (s *Store) EnforceL0Retention(ctx context.Context, tx *sql.Tx, db *DB, maxT
 
 // EnforceRemoteRetention removes all files before a given TXID that are past the retention period.
 func (s *Store) EnforceRemoteRetention(ctx context.Context, cluster, database string, level int, maxTXID ltx.TXID) error {
+	// D4/D6: same bucket-lease gate as CompactDBToLevel (which is the only
+	// in-repo caller of this method); re-checked here too as defense in
+	// depth for any direct caller.
+	if err := s.checkLease(ctx); err != nil {
+		return err
+	}
+
 	start := time.Now()
 
 	// DEF-4: use the injected clock (s.Now), not the real wall clock, so

@@ -290,6 +290,68 @@ func (c *FileStorageClient) Iterator(ctx context.Context, cluster, database stri
 	return store.NewStoragePathSliceIterator(a), nil
 }
 
+// PutIfAbsent atomically creates an object at key with the given contents,
+// succeeding only if no object currently exists there yet (os.O_EXCL).
+// Returns an *lfsb.Error (ErrorTypeConflict, lfsb.ELEASE) if key already
+// exists. key is an arbitrary raw path (e.g. the singleton lease key), NOT a
+// StoragePath.
+func (c *FileStorageClient) PutIfAbsent(ctx context.Context, key string, data []byte) error {
+	filename := filepath.Join(c.dir, filepath.FromSlash(key))
+	if err := os.MkdirAll(filepath.Dir(filename), 0o777); err != nil {
+		return err
+	}
+
+	f, err := os.OpenFile(filename, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		if os.IsExist(err) {
+			return lfsb.Errorf(lfsb.ErrorTypeConflict, lfsb.ELEASE, "object already exists: %s", key)
+		}
+		return err
+	}
+	defer func() { _ = f.Close() }()
+
+	if _, err := f.Write(data); err != nil {
+		return err
+	}
+	return f.Sync()
+}
+
+// GetObject reads the raw bytes of the object at key (an arbitrary raw path,
+// NOT a StoragePath). Returns os.ErrNotExist if key doesn't exist.
+func (c *FileStorageClient) GetObject(ctx context.Context, key string) ([]byte, error) {
+	filename := filepath.Join(c.dir, filepath.FromSlash(key))
+	b, err := os.ReadFile(filename)
+	if os.IsNotExist(err) {
+		return nil, os.ErrNotExist
+	}
+	return b, err
+}
+
+// PutObject unconditionally creates or overwrites the object at key (an
+// arbitrary raw path, NOT a StoragePath).
+func (c *FileStorageClient) PutObject(ctx context.Context, key string, data []byte) error {
+	filename := filepath.Join(c.dir, filepath.FromSlash(key))
+	if err := os.MkdirAll(filepath.Dir(filename), 0o777); err != nil {
+		return err
+	}
+
+	tempFilename := filename + ".tmp"
+	if err := os.WriteFile(tempFilename, data, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tempFilename, filename)
+}
+
+// DeleteObject removes the object at key (an arbitrary raw path, NOT a
+// StoragePath), if present; a no-op if it doesn't exist.
+func (c *FileStorageClient) DeleteObject(ctx context.Context, key string) error {
+	filename := filepath.Join(c.dir, filepath.FromSlash(key))
+	if err := os.Remove(filename); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
 // dirHasFiles returns true if the directory contains any regular files.
 func dirHasFiles(root string) (hasFiles bool, _ error) {
 	err := filepath.Walk(root, func(path string, info fs.FileInfo, err error) error {

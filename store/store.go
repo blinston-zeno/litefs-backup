@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -122,6 +123,20 @@ type Store struct {
 	// path is the directory where we store our data.
 	path string
 
+	// --- bucket-scoped singleton lease (see lease.go; D4, D6) ---
+	//
+	// leaseOwnerID/leaseHostname identify this Store instance for the
+	// lifetime of one Open/Close cycle. leaseHeld caches the outcome of the
+	// most recent live check (checkLease, or the heartbeat) purely for
+	// introspection/Close's release decision -- it is never itself used to
+	// gate a write; checkLease always re-verifies live. leaseCancel/leaseWG
+	// govern the heartbeat goroutine started by startBucketLease.
+	leaseOwnerID  string
+	leaseHostname string
+	leaseHeld     atomic.Bool
+	leaseCancel   context.CancelFunc
+	leaseWG       sync.WaitGroup
+
 	RemoteClient StorageClient
 
 	Levels CompactionLevels
@@ -177,6 +192,15 @@ func (s *Store) Open(ctx context.Context) error {
 	if err := s.acquireSingletonLock(); err != nil {
 		return err
 	}
+
+	// D4/D6: the flock above only protects THIS data path -- it doesn't stop
+	// a different data path sharing the SAME remote bucket from interleaving
+	// or clobbering writes. startBucketLease assigns this Store's lease
+	// identity (and, if background compactions are enabled, starts the
+	// renewal heartbeat); checkLease does the actual acquire-or-refuse check
+	// live, immediately before every remote compaction/retention write. See
+	// store/lease.go.
+	s.startBucketLease(ctx)
 
 	// Drop & recreate our "tmp" directory on the mount.
 	// We use space on the mount so we don't get our IO throttled.
@@ -266,11 +290,16 @@ func (s *Store) acquireSingletonLock() error {
 }
 
 // Close releases resources acquired by Open, including the metadata sqlite
-// database handle and the exclusive singleton lock on Path() (see Open /
-// acquireSingletonLock). Safe to call even if Open was never called, or
-// failed before acquiring them.
+// database handle, the bucket-scoped singleton lease (see lease.go), and the
+// exclusive singleton lock on Path() (see Open / acquireSingletonLock). Safe
+// to call even if Open was never called, or failed before acquiring them.
 func (s *Store) Close() error {
 	var err error
+
+	if lerr := s.stopBucketLease(); err == nil {
+		err = lerr
+	}
+
 	if s.db != nil {
 		err = s.db.Close()
 		s.db = nil

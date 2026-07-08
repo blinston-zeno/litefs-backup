@@ -47,6 +47,33 @@ type StorageClient interface {
 
 	// Iterator returns an iterator over a given database's compaction level.
 	Iterator(ctx context.Context, cluster, db string, level int) (StoragePathIterator, error)
+
+	// PutIfAbsent atomically creates an object at key with the given
+	// contents, succeeding ONLY if no object currently exists there yet
+	// (S3's If-None-Match: "*" conditional-create semantics, also supported
+	// by MinIO). Returns an *lfsb.Error (ErrorTypeConflict, ELEASE) if an
+	// object already exists at key.
+	//
+	// key is an arbitrary raw path, NOT a StoragePath: it's used by the
+	// bucket-scoped singleton lease (see lease.go) to coordinate at most one
+	// *Store as the active writer against a shared bucket, entirely outside
+	// the cluster/database/level namespace the other methods on this
+	// interface address.
+	PutIfAbsent(ctx context.Context, key string, data []byte) error
+
+	// GetObject reads the raw bytes of the object at key (an arbitrary raw
+	// path, NOT a StoragePath). Returns os.ErrNotExist if key doesn't exist.
+	GetObject(ctx context.Context, key string) ([]byte, error)
+
+	// PutObject unconditionally creates or overwrites the object at key (an
+	// arbitrary raw path, NOT a StoragePath). Used to renew or take over the
+	// singleton lease.
+	PutObject(ctx context.Context, key string, data []byte) error
+
+	// DeleteObject removes the object at key (an arbitrary raw path, NOT a
+	// StoragePath), if present; a no-op if it doesn't exist. Used to release
+	// the singleton lease on Close.
+	DeleteObject(ctx context.Context, key string) error
 }
 
 // CalcSnapshotPlan returns a list of storage paths to create a snapshot at the given TXID.

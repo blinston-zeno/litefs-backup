@@ -56,6 +56,14 @@ func (noopStorageClient) WriteFile(ctx context.Context, path StoragePath, r io.R
 	return nil
 }
 func (noopStorageClient) DeleteFiles(ctx context.Context, paths []StoragePath) error { return nil }
+func (noopStorageClient) PutIfAbsent(ctx context.Context, key string, data []byte) error {
+	return nil
+}
+func (noopStorageClient) GetObject(ctx context.Context, key string) ([]byte, error) {
+	return nil, os.ErrNotExist
+}
+func (noopStorageClient) PutObject(ctx context.Context, key string, data []byte) error { return nil }
+func (noopStorageClient) DeleteObject(ctx context.Context, key string) error           { return nil }
 func (noopStorageClient) Iterator(ctx context.Context, cluster, database string, level int) (StoragePathIterator, error) {
 	return NewStoragePathSliceIterator(nil), nil
 }

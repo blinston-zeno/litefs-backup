@@ -80,6 +80,21 @@ func TestServerAuth_EnforcementMatrix(t *testing.T) {
 		}
 	})
 
+	// G-07: with auth disabled and no Authorization header, the cluster is
+	// read from ?cluster= instead - the wire format the real LiteFS client
+	// (litefs/lfsc.BackupClient) actually sends when no LITEFS_CLOUD_TOKEN
+	// is configured. Without this, a token-less LiteFS deployment's real
+	// requests would 401 forever even with auth intentionally off.
+	t.Run("AuthDisabled_QueryClusterFallback", func(t *testing.T) {
+		ts := newAuthTestServer(t, nil)
+
+		resp := ts.do(t, http.MethodGet, "/pos", url.Values{"cluster": {defaultCluster}}, "", nil)
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status=%d, want 200 (no Authorization header, ?cluster= set)", resp.StatusCode)
+		}
+	})
+
 	t.Run("AuthEnabled", func(t *testing.T) {
 		ts := newAuthTestServer(t, []string{token})
 

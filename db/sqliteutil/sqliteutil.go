@@ -43,6 +43,18 @@ func BeginImmediate(db *sql.DB) (*sql.Tx, error) {
 
 		tx, err := db.Begin()
 		if err != nil {
+			// db.Begin() itself issues a (deferred) BEGIN, which under
+			// concurrent writers can also come back SQLITE_BUSY -- e.g. when
+			// a peer's checkpoint/WAL activity transiently holds a lock. The
+			// upgrade-retry below only ever saw errors from the "ROLLBACK;
+			// BEGIN IMMEDIATE" Exec, so this busy escaped bare and callers
+			// (WriteTx -> POST /db/tx) saw a raw "database is locked" mapped
+			// to a 500 instead of just waiting their turn. Retry it on the
+			// same transient class rather than surfacing it.
+			if isBusyError(err) {
+				lastErr = err
+				continue
+			}
 			return nil, err
 		}
 

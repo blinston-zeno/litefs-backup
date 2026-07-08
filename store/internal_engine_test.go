@@ -15,20 +15,6 @@ import (
 	"github.com/superfly/ltx"
 )
 
-// skipUntilFixed is a package-local copy of testingutil.SkipUntilFixed's
-// logic (see internal/testingutil/skip.go). It can't simply be imported
-// here: this file is part of package "store" itself (white-box internal
-// tests), and testingutil imports "store" (for FileStorageClient), which
-// the Go toolchain rejects as an import cycle for in-package test files.
-// Behavior is identical: skips unless LFSB_RUN_FINDINGS=1 is set.
-func skipUntilFixed(tb testing.TB, id string) {
-	tb.Helper()
-	if os.Getenv("LFSB_RUN_FINDINGS") == "1" {
-		return
-	}
-	tb.Skipf("known defect %s (set LFSB_RUN_FINDINGS=1 to reproduce)", id)
-}
-
 // noopStorageClient is a zero-op StorageClient. mock.StorageClient (from the
 // "mock" package) would be the natural fit here, but package store's
 // internal ([package store], not store_test) test binary cannot import
@@ -353,7 +339,6 @@ func TestStoreEngine_Internal_CreateTxn_OverlapGuard(t *testing.T) {
 		minTXID    ltx.TXID
 		maxTXID    ltx.TXID
 		wantErrSub string
-		defect     string // non-empty: guarded RED, documents desired (not actual) behavior
 	}{
 		{name: "OverlapMiddle", minTXID: 7, maxTXID: 8, wantErrSub: "overlapping txid range"},
 		{name: "OverlapMax", minTXID: 10, maxTXID: 12, wantErrSub: "overlapping txid range"},
@@ -364,10 +349,6 @@ func TestStoreEngine_Internal_CreateTxn_OverlapGuard(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.defect != "" {
-				skipUntilFixed(t, tc.defect)
-			}
-
 			// Each subtest runs in its own tx and rolls back so the seeded
 			// [5,10] row (and prior successful subtests) doesn't interfere.
 			tx, err := sqliteutil.BeginImmediate(s.db)

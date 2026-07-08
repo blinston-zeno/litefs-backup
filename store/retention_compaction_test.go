@@ -1237,8 +1237,9 @@ func TestStore_TopLevelRetention(t *testing.T) {
 }
 
 func TestNewStore_DefaultLevelsOpen(t *testing.T) {
-	testingutil.SkipUntilFixed(t, "DEF-8 (P0, CONFIRMED): store.NewStore's default Levels slice parks {Level:9} at index 4, which fails CompactionLevels.Validate (\"compaction level number out of order: 9, expected 4\"), so lfsb-server cannot boot with the shipped default configuration")
-
+	// F-01/DEF-8 FIXED (Phase 3): {Level:9} removed from the default non-snapshot
+	// Levels slice; Open() now succeeds with the shipped default config. Kept
+	// unguarded as a permanent regression guard.
 	s := store.NewStore(&lfsb.Config{Path: filepath.Join(t.TempDir(), "data")})
 	s.RemoteClient = NewFileStorageClient(t.TempDir())
 	s.CompactionEnabled = false

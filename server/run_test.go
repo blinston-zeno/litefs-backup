@@ -375,8 +375,9 @@ func TestServerRun_DataPathNotWritable(t *testing.T) {
 // test suite as well, even though the fix belongs to the retention-compaction
 // area.
 func TestServerRun_DEF8_DefaultLevelsBlockBoot(t *testing.T) {
-	testingutil.SkipUntilFixed(t, "DEF-8: store.NewStore's default Levels (incl. Level 9 in the ordered non-snapshot slice) fail CompactionLevels.Validate unconditionally, so server.Run cannot boot with any configuration (see specs/retention-compaction.md F3a)")
-
+	// F-01/DEF-8 FIXED (Phase 3): the snapshot level was removed from the default
+	// non-snapshot Levels slice, so the shipped default config now boots. Kept
+	// unguarded as a permanent regression guard.
 	addr := baseEnv(t)
 	_ = addr
 

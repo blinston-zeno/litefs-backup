@@ -56,13 +56,20 @@ func NewStore(config *lfsb.Config) *Store {
 		path:              config.Path,
 		CompactionEnabled: true,
 		SnapshotInterval:  24 * time.Hour,
+		// CompactionLevels holds ONLY the non-snapshot levels (index must == Level;
+		// see CompactionLevels.Validate). The snapshot level (CompactionLevelSnapshot=9)
+		// is handled specially and must NOT appear here — including it made the default
+		// config fail Validate ("level out of order: 9, expected 4"), so lfsb-server
+		// could not start (F-01/DEF-8, introduced by 42fab81), and also broke MaxLevel()
+		// and the L3->snapshot chain. Snapshot retention (30d) is enforced separately
+		// via SnapshotRetention (see EnforceRemoteRetention wiring, F-05).
 		Levels: []*CompactionLevel{
 			{Level: 0, Retention: 1 * time.Hour},
 			{Level: 1, Interval: 10 * time.Second, Retention: 1 * time.Hour},
 			{Level: 2, Interval: 5 * time.Minute, Retention: 30 * 24 * time.Hour},
 			{Level: 3, Interval: 1 * time.Hour, Retention: 30 * 24 * time.Hour},
-			{Level: 9, Retention: 30 * 24 * time.Hour},
 		},
+		SnapshotRetention: 30 * 24 * time.Hour,
 		Now: func() time.Time {
 			return time.Now()
 		},
@@ -97,6 +104,10 @@ type Store struct {
 	RemoteClient StorageClient
 
 	Levels CompactionLevels
+
+	// SnapshotRetention is the retention for the special snapshot level
+	// (CompactionLevelSnapshot), which is not part of the Levels slice.
+	SnapshotRetention time.Duration
 
 	Now func() time.Time
 

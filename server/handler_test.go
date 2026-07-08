@@ -1050,7 +1050,6 @@ func TestRestoreCheck(t *testing.T) {
 	})
 
 	t.Run("FutureTXIDRejected", func(t *testing.T) {
-		testingutil.SkipUntilFixed(t, "XF-2: GET /db/restore/check with a future txid returns 200 instead of 404 ENOTXID")
 		ts := newTestServer(t)
 		restoreFixture(t, ts)
 
@@ -1068,19 +1067,21 @@ func TestRestoreCheck(t *testing.T) {
 		ts := newTestServer(t)
 		restoreFixture(t, ts)
 
-		txID, timestamp, err := ts.client(defaultCluster).RestoreCheck(context.Background(), defaultDB, url.Values{"txid": {"0000000000000003"}})
-		if err != nil {
-			t.Fatal(err)
+		// txid=3 falls strictly inside the [3-4] L2 file's range -- it isn't
+		// a file boundary at any remote level, and the standalone
+		// lower-level file that used to cover txid=3 is gone once it's been
+		// compacted into that L2 file. No plan can land exactly on txid=3,
+		// so restore/check must reject it with ENOTXID rather than silently
+		// approving an earlier, understated restore point (formerly
+		// documented as D-note-5; fixed alongside the CalcSnapshotPlan
+		// exact-landing requirement).
+		resp := ts.do(t, http.MethodGet, "/db/restore/check", url.Values{"db": {defaultDB}, "txid": {"0000000000000003"}}, "cluster "+defaultCluster, nil)
+		if got, want := resp.StatusCode, http.StatusNotFound; got != want {
+			t.Fatalf("status=%d, want %d", got, want)
 		}
-		if got, want := txID, ltx.TXID(3); got != want {
-			t.Fatalf("txID=%s, want %s", got, want)
-		}
-		// Current (documented) behavior: the plan for txid=3 excludes the
-		// [3-4] L2 file (its MaxTXID=4 > 3), so the reported timestamp is the
-		// earlier file [1-2]'s metadata timestamp -- it understates the
-		// actual restore point. See specs/http-handlers.md D-note-5.
-		if got, want := timestamp.UTC(), ts0.Add(10*time.Minute); !got.Equal(want) {
-			t.Fatalf("timestamp=%s, want %s (documented understatement)", got, want)
+		code, _, _ := decodeErr(t, resp)
+		if got, want := code, "ENOTXID"; got != want {
+			t.Fatalf("code=%q, want %q", got, want)
 		}
 	})
 

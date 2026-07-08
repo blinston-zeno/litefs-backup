@@ -87,7 +87,9 @@ func TestCalcSnapshotPlan(t *testing.T) {
 			}
 		}
 
-		if a, err := store.CalcSnapshotPlan(context.Background(), &client, "cluster", "db", 100); err != nil {
+		// Requested txID (3) must match the plan's last file exactly -- it's
+		// the highest TXID actually available here, not an overshoot.
+		if a, err := store.CalcSnapshotPlan(context.Background(), &client, "cluster", "db", 3); err != nil {
 			t.Fatal(err)
 		} else if got, want := a, []store.StoragePath{
 			{Level: 0, MinTXID: 1, MaxTXID: 1},

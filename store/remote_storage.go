@@ -91,6 +91,17 @@ func CalcSnapshotPlan(ctx context.Context, client StorageClient, cluster, databa
 		return nil, lfsb.ErrTxNotAvailable
 	}
 
+	// Return an error if the assembled plan doesn't land exactly on the
+	// requested TXID. Every remote level's files only carry their own
+	// compaction boundaries, so if none of them end exactly at txID, the
+	// plan above silently lands on the nearest earlier boundary instead.
+	// Restoring to that earlier state and reporting success would silently
+	// hand back stale data for the requested TXID, so surface ENOTXID
+	// instead of an inexact snapshot.
+	if paths.MaxTXID() != txID {
+		return nil, lfsb.ErrTxNotAvailable
+	}
+
 	return paths, nil
 }
 

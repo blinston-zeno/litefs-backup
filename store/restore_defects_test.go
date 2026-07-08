@@ -97,9 +97,6 @@ func buildMidRangeTxidTopology(t *testing.T, s *store.Store, seed int64) []testi
 // 6.1 — D1: RestoreToTx silently restores an earlier state when the
 // requested txid is not a file boundary at any remote level.
 func TestRestoreDefect_MidRangeTxidSilentlyRestoresEarlierState(t *testing.T) {
-	testingutil.SkipUntilFixed(t, "D1: RestoreToTx(txid=6) silently restores state@4 and reports success, "+
-		"when txid 6 falls strictly between remote L1 boundaries [1-4] and [5-8]")
-
 	s := newOpenStore(t, filepath.Join(t.TempDir(), "00"))
 	versions := buildMidRangeTxidTopology(t, s, 20)
 	ctx := context.Background()
@@ -121,9 +118,6 @@ func TestRestoreDefect_MidRangeTxidSilentlyRestoresEarlierState(t *testing.T) {
 // 6.2 — D1/D3: GET /db/restore/check must not report success for a
 // nonexistent restore point, nor lie about which txid it actually approved.
 func TestRestoreDefect_RestoreCheckMidRangeTxid(t *testing.T) {
-	testingutil.SkipUntilFixed(t, "D1/D3: GET /db/restore/check?txid=6 200s with txID=6 in the mid-range-txid "+
-		"topology, advertising a restore point that doesn't exist")
-
 	dir := t.TempDir()
 	remote := NewFileStorageClient(filepath.Join(dir, "remote"))
 	baseURL, s := newDefectTestServer(t, remote)
@@ -148,9 +142,6 @@ func TestRestoreDefect_RestoreCheckMidRangeTxid(t *testing.T) {
 // 6.3 — D2: dry-run (GET /db/restore/check) and the real restore (POST
 // /db/restore) must agree for a txid ahead of the current pos.
 func TestRestoreDefect_RestoreCheckTxidAheadOfPos(t *testing.T) {
-	testingutil.SkipUntilFixed(t, "D2: GET /db/restore/check approves (200) a txid ahead of pos.TXID, "+
-		"while POST /db/restore correctly rejects the same txid with 404 ENOTXID")
-
 	dir := t.TempDir()
 	remote := NewFileStorageClient(filepath.Join(dir, "remote"))
 	baseURL, s := newDefectTestServer(t, remote)

@@ -11,8 +11,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/stephen/litefs-backup/internal/testingutil"
 )
 
 // binPath is the path to the freshly-built lfsb binary, set up once in
@@ -162,8 +160,6 @@ func TestRootCompletionWorksWithoutCluster(t *testing.T) {
 	if testing.Short() {
 		t.Skip("subprocess e2e test skipped in -short mode")
 	}
-	testingutil.SkipUntilFixed(t, "B5: rootCmd.PersistentPreRunE blocks completion/help subcommands without --cluster")
-
 	stdout, stderr, code := runBin(t, nil, "completion", "bash")
 	if code != 0 {
 		t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)

@@ -26,6 +26,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"time"
 
@@ -324,6 +325,12 @@ func (c *Client) newRequest(ctx context.Context, method string, u url.URL, body 
 		return nil, err
 	}
 	u.Scheme, u.Host = baseURL.Scheme, baseURL.Host
+	// B2: preserve any path prefix on the configured base URL (e.g. a
+	// reverse-proxy mounting the API under a subpath) instead of discarding
+	// it and only keeping the request's own path.
+	if baseURL.Path != "" && baseURL.Path != "/" {
+		u.Path = path.Join(baseURL.Path, u.Path)
+	}
 
 	req, err := http.NewRequest(method, u.String(), body)
 	if err != nil {

@@ -96,8 +96,6 @@ func TestClientAuthHeader(t *testing.T) {
 }
 
 func TestClientBaseURLPathJoined(t *testing.T) {
-	testingutil.SkipUntilFixed(t, "B2: client.newRequest copies only Scheme/Host from Client.URL, silently dropping any path prefix")
-
 	var gotPath string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path

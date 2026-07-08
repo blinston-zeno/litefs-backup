@@ -18,7 +18,6 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
-	"github.com/stephen/litefs-backup/internal/testingutil"
 	"github.com/superfly/ltx"
 )
 
@@ -333,8 +332,6 @@ func TestRootFlags(t *testing.T) {
 	})
 
 	t.Run("endpoint_path_prefix_preserved", func(t *testing.T) {
-		testingutil.SkipUntilFixed(t, "B2: client.newRequest copies only Scheme/Host from --endpoint, silently dropping any path prefix")
-
 		log := newRequestLog()
 		srv, _ := newMockServer(t, log.handler(http.StatusOK, "application/json", "{}"))
 
@@ -355,8 +352,6 @@ func TestRootFlags(t *testing.T) {
 	})
 
 	t.Run("cluster_with_space_rejected_locally", func(t *testing.T) {
-		testingutil.SkipUntilFixed(t, "B8: no client-side lfsb.ValidateClusterName check; a cluster name with a space reaches the server and produces a confusing 401 instead of a local error")
-
 		ts := startTestServer(t)
 
 		_, err := runCLI(t, "list", "-c", "two words", "-e", ts.URL)
@@ -420,8 +415,6 @@ func TestList(t *testing.T) {
 	})
 
 	t.Run("output_sorted_by_database_name", func(t *testing.T) {
-		testingutil.SkipUntilFixed(t, "B6: list.go ranges a map, so row order is nondeterministic")
-
 		ts := startTestServer(t)
 		names := []string{"db-h", "db-g", "db-f", "db-e", "db-d", "db-c", "db-b", "db-a"}
 		for _, n := range names {
@@ -569,8 +562,6 @@ func TestInfo(t *testing.T) {
 	})
 
 	t.Run("nil_timestamp_does_not_panic", func(t *testing.T) {
-		testingutil.SkipUntilFixed(t, "B1: info.go calls p.Timestamp.String() on a *time.Time, which panics when maxTimestamp is absent from the response")
-
 		_, argsFn := newMockServer(t, scripted(http.StatusOK, "application/json",
 			`{"name":"mydb","restorablePaths":[{"maxTxId":"0000000000000005","postApplyChecksum":"8000000000000000"}]}`))
 
@@ -1135,8 +1126,6 @@ func TestTableRendering(t *testing.T) {
 }
 
 func TestTableTitleNoANSIWhenNotTTY(t *testing.T) {
-	testingutil.SkipUntilFixed(t, "B7: output.go's Table/VerticalTable wrap the title in aurora.Bold unconditionally, emitting ANSI escapes even when the writer is not a TTY")
-
 	var buf bytes.Buffer
 	if err := Table(&buf, "title", [][]string{{"a"}}, "col1"); err != nil {
 		t.Fatalf("unexpected error: %s", err)

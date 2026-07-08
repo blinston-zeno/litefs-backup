@@ -40,4 +40,5 @@ func Execute() {
 func init() {
 	rootCmd.PersistentFlags().StringP("cluster", "c", os.Getenv("LFSB_CLUSTER"), "lfsb cluster name")
 	rootCmd.PersistentFlags().StringP("endpoint", "e", os.Getenv("LFSB_ENDPOINT"), "lfsb endpoint")
+	rootCmd.PersistentFlags().StringP("token", "t", os.Getenv("LFSB_TOKEN"), "lfsb auth token (if the server sets LFSB_AUTH_TOKEN)")
 }

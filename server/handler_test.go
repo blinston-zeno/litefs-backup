@@ -38,13 +38,18 @@ func TestAuthMiddleware(t *testing.T) {
 		{"NoHeader", "", http.StatusUnauthorized, "EINVALIDAUTH"},
 		{"WrongScheme", "Bearer abc", http.StatusUnauthorized, "EINVALIDAUTH"},
 		{"SchemeOnly", "cluster", http.StatusUnauthorized, "EINVALIDAUTH"},
-		{"TooManyParts", "cluster foo bar", http.StatusUnauthorized, "EINVALIDAUTH"},
 		{"NameTooLong", "cluster " + strings.Repeat("a", 33), http.StatusBadRequest, "EBADCLUSTER"},
 		{"NameBadChar", "cluster foo/bar", http.StatusBadRequest, "EBADCLUSTER"},
 		{"NameLeadingDot", "cluster .hidden", http.StatusBadRequest, "EBADCLUSTER"},
 		{"SchemeCaseInsensitive", "CLUSTER c1", http.StatusOK, ""},
 		{"Valid", "cluster c1", http.StatusOK, ""},
 		{"MaxLenName", "cluster " + strings.Repeat("a", 32), http.StatusOK, ""},
+		// TooManyParts ("cluster c1 bar"): F-16 (specs/design-auth.md §3.2/
+		// §9) makes this the 3-part "cluster <name> <token>" shape. With no
+		// LFSB_AUTH_TOKEN configured (this test's server), the token is
+		// accepted-and-ignored, so this now succeeds rather than 401ing -
+		// the one pinned-behavior flip introduced by that change.
+		{"TooManyParts", "cluster foo bar", http.StatusOK, ""},
 	}
 
 	ts := newTestServer(t)

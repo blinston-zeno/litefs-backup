@@ -28,7 +28,7 @@ authored and graciously donated by [@benbjohnson](http://github.com/benbjohnson)
    * [Configuration](#configuration)
 
 ## Limitations & differences with LiteFS Cloud
-- Lfsb does not do any authentication and assumes access across a private network.
+- Lfsb has no authentication by default and assumes access across a private network; set `LFSB_AUTH_TOKEN` to require a shared secret on every request (see [Authentication](#authentication)).
 - Lfsb is API-compatible with [LiteFS](http://github.com/superfly/litefs), but its control plane API slightly differs from LiteFS Cloud. Calls from packages like [lfsc-go](https://github.com/superfly/lfsc-go) may not work or have expected results.
 - Lfsb expects to be run as a singleton service. Running multiple instances could cause corruption or inconsistencies.
 
@@ -90,7 +90,7 @@ COPY --from=flyio/litefs:sha-2e78724 /usr/local/bin/litefs /usr/local/bin/litefs
 
 Configure your service running litefs with two environment variables:
 - Set `LITEFS_CLOUD_ENDPOINT` to the location of your newly deployed lfsb. On fly, this might look like `http://someones-litefs-backup.internal:2200`.
-- Set `LITEFS_CLOUD_TOKEN` to `cluster [cluster name]`, e.g. `cluster canary`. Clusters do not need to be pre-registered.
+- Set `LITEFS_CLOUD_TOKEN` to `cluster [cluster name]`, e.g. `cluster canary`. Clusters do not need to be pre-registered. If the server has `LFSB_AUTH_TOKEN` set, append the token as a third space-separated part instead: `cluster canary [token]` (see [Authentication](#authentication)).
 
 ## Using the control plane
 
@@ -106,6 +106,7 @@ You can optionally set `LFSB_CLUSTER` and `LFSB_ENDPOINT` to your expected clust
 ```sh
 export LFSB_CLUSTER="prod" # or --cluster
 export LFSB_ENDPOINT="http://someones-litefs-backup.internal:2200" # or --endpoint
+export LFSB_TOKEN="..." # or --token, only needed if the server has LFSB_AUTH_TOKEN set
 ```
 
 If you are using fly.io, [setup a wireguard vpn](https://fly.io/docs/networking/private-networking/#private-network-vpn) to connect into your private network:
@@ -143,11 +144,39 @@ Lfsb is organized into clusters. A cluster can contain multiple sqlite databases
 have a `prod` cluster with `users.db` and `datapoints.db` and another cluster `beta` with separate `users.db` and `jobs.db`.
 
 ## Authentication
-Lfsb does not support any authentication scheme. To keep API-compatibility with LiteFS,
-the `Authorization` header is still used to identify which cluster LiteFS is connecting to.
+To keep API-compatibility with LiteFS, the `Authorization` header is always used to identify
+which cluster LiteFS is connecting to. It's in the format `cluster [cluster name]`, instead of
+the LiteFS Cloud format `FlyV1 [token]`.
 
-The authorization header is in the format `cluster [cluster name]`,
-instead of the LiteFS Cloud format `FlyV1 [token]`.
+By default lfsb performs **no authentication** beyond parsing that header - any request that
+names a cluster is accepted. This is fine on a private network (a VPC, or behind Tailscale/a
+VPN) but means anyone who can reach the port has full read/write/restore/delete access. lfsb
+logs a `authentication DISABLED` warning at startup as a reminder.
+
+To require a shared secret, set `LFSB_AUTH_TOKEN` on the server (see
+[Configuration](#lfsb_auth_token-optional) below). Once set, requests must carry the token as a
+third, space-separated part of the same header: `cluster [cluster name] [token]`. This keeps a
+single identity channel and works with LiteFS unmodified, since LiteFS forwards whatever you put
+in `LITEFS_CLOUD_TOKEN` verbatim as the `Authorization` header - no LiteFS code changes needed:
+
+- **LiteFS** (`litefs.yml` or env): `LITEFS_CLOUD_TOKEN="cluster prod 4f0c...e9"` (or
+  `backup.auth-token` in `litefs.yml`).
+- **lfsb CLI**: pass `--token`/`-t`, or set `LFSB_TOKEN`; the CLI assembles the header for you.
+- **curl**: `curl -H "Authorization: cluster prod $TOKEN" ...`.
+
+Generate a token with `openssl rand -hex 32`. `LFSB_AUTH_TOKEN` accepts a comma-separated list
+(e.g. `"new,old"`) so you can rotate a token with zero downtime: add the new token, roll clients
+over to it, then drop the old one from the list.
+
+Rollout order matters: deploy the server first with `LFSB_AUTH_TOKEN` unset (behavior is
+unchanged for existing clients), then set the token on each LiteFS primary (the server, still
+unenforced, accepts and ignores it), then finally set `LFSB_AUTH_TOKEN` on the server to start
+enforcing. Rolling back is just unsetting `LFSB_AUTH_TOKEN` again - clients keep sending their
+3-part header, which the disabled server accepts and ignores.
+
+Note that lfsb does not terminate TLS; it serves plain HTTP. If you need transport security over
+an untrusted network, put a TLS-terminating proxy (or something like Tailscale) in front of it -
+`LFSB_AUTH_TOKEN` authenticates the request, it does not encrypt it.
 
 ## Storage subsystem
 Lfsb stores data in two places:
@@ -208,6 +237,15 @@ The AWS S3 secret key to use.
 ### `SENTRY_DSN` (optional)
 The [Sentry DSN](https://docs.sentry.io/concepts/key-terms/dsn-explainer/) to use. Sentry reporting will be
 disabled if unset.
+
+### `LFSB_AUTH_TOKEN` (optional)
+Server-side: a shared secret (or comma-separated list of secrets, for rotation) that requests
+must present. When unset (the default), authentication is disabled -- see
+[Authentication](#authentication). Each token must be at least 16 bytes and must not contain a
+space or comma. Generate one with `openssl rand -hex 32`.
+
+Client-side, the corresponding settings are the `lfsb` CLI's `--token`/`-t` flag or `LFSB_TOKEN`
+env var, and LiteFS's own `LITEFS_CLOUD_TOKEN` / `backup.auth-token`.
 
 ## E2E
 

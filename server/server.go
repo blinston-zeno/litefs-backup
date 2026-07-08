@@ -52,7 +52,13 @@ func NewServer(config *lfsb.Config, store *store.Store) *Server {
 
 func (s *Server) Open() error {
 	r := chi.NewRouter()
-	r.Use(httputil.CheckClusterNoAuth)
+	r.Use(httputil.CheckClusterAuth(s.config.AuthTokens))
+
+	if len(s.config.AuthTokens) > 0 {
+		slog.Info("authentication enabled", slog.Int("tokens", len(s.config.AuthTokens)))
+	} else {
+		slog.Warn("authentication DISABLED — every request that names a cluster has full read/write/delete access; bind only to a private network interface (LFSB_BIND) or set LFSB_AUTH_TOKEN")
+	}
 
 	r.Route("/db", func(r chi.Router) {
 		r.Get("/snapshot", httputil.APIHandler(s.handleGetDBSnapshot))

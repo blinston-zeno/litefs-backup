@@ -15,7 +15,7 @@ import (
 func clearLfsbEnv(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{"LFSB_DATA_PATH", "LFSB_BIND", "BUCKET_NAME",
-		"AWS_ENDPOINT_URL_S3", "SENTRY_DSN", "AWS_REGION"} {
+		"AWS_ENDPOINT_URL_S3", "SENTRY_DSN", "AWS_REGION", "LFSB_AUTH_TOKEN"} {
 		t.Setenv(k, "")
 	}
 }
@@ -234,5 +234,97 @@ func TestConfigFromEnv_RequiresRegion(t *testing.T) {
 	}
 	if got := err.Error(); !strings.Contains(strings.ToUpper(got), "AWS_REGION") {
 		t.Fatalf("error %q does not mention AWS_REGION", got)
+	}
+}
+
+// TestConfigFromEnv_AuthTokens exercises F-16's LFSB_AUTH_TOKEN parsing:
+// unset -> disabled (nil slice); single/comma-list tokens trimmed and
+// split; malformed entries (empty item, too short, contains a space or
+// comma) fail fast at config time with EINVALIDCONFIG.
+func TestConfigFromEnv_AuthTokens(t *testing.T) {
+	const validA = "aaaaaaaaaaaaaaaa"       // 16 bytes, exactly the minimum
+	const validB = "bbbbbbbbbbbbbbbbbbbbbb" // 22 bytes
+
+	baseEnv := map[string]string{
+		"LFSB_DATA_PATH": "/tmp/lfsb",
+		"BUCKET_NAME":    "b",
+		"AWS_REGION":     "us-east-1",
+	}
+
+	for _, tt := range []struct {
+		name        string
+		authToken   string // LFSB_AUTH_TOKEN value; "" means leave unset
+		wantTokens  []string
+		wantErrCode string
+		wantErrSub  string // substring expected in the error message
+	}{
+		{
+			name:       "Unset_DisablesAuth",
+			authToken:  "",
+			wantTokens: nil,
+		},
+		{
+			name:       "SingleToken",
+			authToken:  validA,
+			wantTokens: []string{validA},
+		},
+		{
+			name:       "CommaList_TrimsSurroundingSpace",
+			authToken:  validA + " , " + validB,
+			wantTokens: []string{validA, validB},
+		},
+		{
+			name:        "EmptyItem_TrailingComma",
+			authToken:   validA + ",",
+			wantErrCode: "EINVALIDCONFIG",
+			wantErrSub:  "empty token",
+		},
+		{
+			name:        "TokenTooShort",
+			authToken:   "short",
+			wantErrCode: "EINVALIDCONFIG",
+			wantErrSub:  "at least 16 bytes",
+		},
+		{
+			name:        "TokenContainsSpace",
+			authToken:   "has a space here",
+			wantErrCode: "EINVALIDCONFIG",
+			wantErrSub:  "must not contain spaces or commas",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			clearLfsbEnv(t)
+			for k, v := range baseEnv {
+				t.Setenv(k, v)
+			}
+			if tt.authToken != "" {
+				t.Setenv("LFSB_AUTH_TOKEN", tt.authToken)
+			}
+
+			got, err := lfsb.ConfigFromEnv()
+
+			if tt.wantErrCode != "" {
+				if err == nil {
+					t.Fatal("expected an error, got nil")
+				}
+				if code := lfsb.ErrorCode(err); code != tt.wantErrCode {
+					t.Fatalf("ErrorCode=%q, want %q", code, tt.wantErrCode)
+				}
+				if !strings.Contains(err.Error(), tt.wantErrSub) {
+					t.Fatalf("error %q does not contain %q", err.Error(), tt.wantErrSub)
+				}
+				if got != nil {
+					t.Fatalf("got=%#v, want nil config on error", got)
+				}
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !reflect.DeepEqual(got.AuthTokens, tt.wantTokens) {
+				t.Fatalf("AuthTokens=%#v, want %#v", got.AuthTokens, tt.wantTokens)
+			}
+		})
 	}
 }

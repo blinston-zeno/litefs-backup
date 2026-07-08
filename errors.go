@@ -74,6 +74,8 @@ const (
 	ENOCLUSTER         = "ENOCLUSTER"
 	ENOCOMPACTION      = "ENOCOMPACTION"
 	EPARTIALCOMPACTION = "EPARTIALCOMPACTION"
+	EAUTHREQUIRED      = "EAUTHREQUIRED"
+	EBADTOKEN          = "EBADTOKEN"
 )
 
 var (
@@ -100,6 +102,15 @@ var (
 	ErrTimestampNotAvailable = Errorf(ErrorTypeNotFound, "ENOTIMESTAMP", "timestamp not available")
 
 	ErrPageSizeMismatch = Errorf(ErrorTypeUnprocessable, "EBADHEADER", "page size mismatch")
+
+	// ErrAuthTokenRequired is returned when shared-secret authentication is
+	// enabled (Config.AuthTokens non-empty) but the request's Authorization
+	// header did not include a token (i.e. "cluster <name>" with no third
+	// part).
+	ErrAuthTokenRequired = Errorf(ErrorTypeAuth, EAUTHREQUIRED, "authentication required: token missing from authorization header")
+	// ErrAuthTokenInvalid is returned when a token was supplied but does not
+	// match any of the server's configured tokens.
+	ErrAuthTokenInvalid = Errorf(ErrorTypeAuth, EBADTOKEN, "authentication failed: invalid token")
 )
 
 // IsApplicationError returns true if err is an lfsc.Error or ltx.PositionMismatchError.

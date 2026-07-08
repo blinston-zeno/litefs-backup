@@ -136,6 +136,13 @@ func TestCheckClusterNoAuth_ValidHeader(t *testing.T) {
 		{name: "name_numeric", auth: "cluster 123", wantStatus: http.StatusOK, wantCluster: "123"},
 		{name: "name_interior_dotdot", auth: "cluster a..b", wantStatus: http.StatusOK, wantCluster: "a..b"},
 		{name: "name_trailing_dot", auth: "cluster a.", wantStatus: http.StatusOK, wantCluster: "a."},
+		// three_parts ("cluster foo bar"): with authentication disabled
+		// (CheckClusterNoAuth == CheckClusterAuth(nil)), a supplied third
+		// part is accepted-and-ignored per specs/design-auth.md §3.2 - the
+		// one pinned-behavior flip introduced by F-16 (see §9 of that doc:
+		// this case moved here from TestCheckClusterNoAuth_InvalidFormat,
+		// where it used to 401).
+		{name: "three_parts", auth: "cluster foo bar", wantStatus: http.StatusOK, wantCluster: "foo"},
 	}
 
 	for _, tt := range cases {
@@ -159,7 +166,9 @@ func TestCheckClusterNoAuth_InvalidFormat(t *testing.T) {
 		{name: "scheme_basic_b64", auth: "Basic Y2x1c3Rlcjpmb28=", wantStatus: http.StatusUnauthorized, wantCode: "EINVALIDAUTH", wantErrMsg: wantMsg},
 		{name: "scheme_only", auth: "cluster", wantStatus: http.StatusUnauthorized, wantCode: "EINVALIDAUTH", wantErrMsg: wantMsg},
 		{name: "scheme_only_trailing_removed", auth: "clusterfoo", wantStatus: http.StatusUnauthorized, wantCode: "EINVALIDAUTH", wantErrMsg: wantMsg},
-		{name: "three_parts", auth: "cluster foo bar", wantStatus: http.StatusUnauthorized, wantCode: "EINVALIDAUTH", wantErrMsg: wantMsg},
+		// three_parts moved to TestCheckClusterNoAuth_ValidHeader: with
+		// auth disabled a 3-part "cluster <name> <token>" header now
+		// succeeds, token accepted-and-ignored (specs/design-auth.md §9).
 		{name: "trailing_space", auth: "cluster foo ", wantStatus: http.StatusUnauthorized, wantCode: "EINVALIDAUTH", wantErrMsg: wantMsg},
 		{name: "double_space", auth: "cluster  foo", wantStatus: http.StatusUnauthorized, wantCode: "EINVALIDAUTH", wantErrMsg: wantMsg},
 		{name: "leading_space_direct", auth: " cluster foo", wantStatus: http.StatusUnauthorized, wantCode: "EINVALIDAUTH", wantErrMsg: wantMsg},
@@ -546,10 +555,242 @@ func TestClusterNameFromContext_HandlerWithoutMiddleware(t *testing.T) {
 	}
 }
 
-// T16: TestTestingutilClient_ClusterFieldSendsAuth — EXPECTED RED (defect N1).
-func TestTestingutilClient_ClusterFieldSendsAuth(t *testing.T) {
-	testingutil.SkipUntilFixed(t, "N1: testingutil.Client.Cluster is sent as a ?cluster= query param the server never reads; only AuthToken populates the Authorization header")
+// ---- F-16: CheckClusterAuth (shared-secret auth layer) ----
 
+// doAuthWithTokens is doAuth but against a middleware built with the given
+// configured tokens instead of the always-disabled CheckClusterNoAuth.
+func doAuthWithTokens(t *testing.T, tokens []string, authValue string, setHeader bool) (*httptest.ResponseRecorder, *nextRecorder) {
+	t.Helper()
+
+	rec := &nextRecorder{}
+	chain := httputil.CheckClusterAuth(tokens)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec.called = true
+		rec.cluster = httputil.ClusterNameFromContext(r.Context())
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	if setHeader {
+		req.Header.Set("Authorization", authValue)
+	}
+
+	rr := httptest.NewRecorder()
+	chain.ServeHTTP(rr, req)
+	return rr, rec
+}
+
+// TestCheckClusterAuth_Disabled proves CheckClusterAuth(nil) behaves exactly
+// like CheckClusterNoAuth: 2-part and 3-part (token ignored) headers both
+// succeed; malformed shapes (trailing/double space) remain 401.
+func TestCheckClusterAuth_Disabled(t *testing.T) {
+	cases := []struct {
+		name        string
+		auth        string
+		wantStatus  int
+		wantCode    string
+		wantCluster string
+	}{
+		{name: "two_part", auth: "cluster foo", wantStatus: http.StatusOK, wantCluster: "foo"},
+		{name: "three_part_garbage_token", auth: "cluster foo whatever-junk", wantStatus: http.StatusOK, wantCluster: "foo"},
+		{name: "trailing_space", auth: "cluster foo ", wantStatus: http.StatusUnauthorized, wantCode: "EINVALIDAUTH"},
+		{name: "double_space", auth: "cluster  foo", wantStatus: http.StatusUnauthorized, wantCode: "EINVALIDAUTH"},
+	}
+
+	for _, tt := range cases {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			rr, rec := doAuthWithTokens(t, nil, tt.auth, true)
+			if rr.Code != tt.wantStatus {
+				t.Fatalf("status = %d, want %d", rr.Code, tt.wantStatus)
+			}
+			if tt.wantStatus == http.StatusOK {
+				if !rec.called || rec.cluster != tt.wantCluster {
+					t.Fatalf("rec = %+v, want called with cluster=%q", rec, tt.wantCluster)
+				}
+				return
+			}
+			er := decodeErr(t, rr)
+			if er.Code != tt.wantCode {
+				t.Fatalf("code = %q, want %q", er.Code, tt.wantCode)
+			}
+		})
+	}
+}
+
+// TestCheckClusterAuth_Enabled exercises the enforcement matrix from
+// specs/design-auth.md §3.2 with a single configured token.
+func TestCheckClusterAuth_Enabled(t *testing.T) {
+	const token = "tok-aaaaaaaaaaaaaaaa"
+	tokens := []string{token}
+
+	t.Run("no_token_required", func(t *testing.T) {
+		rr, rec := doAuthWithTokens(t, tokens, "cluster foo", true)
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401", rr.Code)
+		}
+		if rec.called {
+			t.Fatal("next handler should not have been called")
+		}
+		er := decodeErr(t, rr)
+		if er.Code != "EAUTHREQUIRED" {
+			t.Fatalf("code = %q, want EAUTHREQUIRED", er.Code)
+		}
+	})
+
+	t.Run("wrong_token", func(t *testing.T) {
+		rr, rec := doAuthWithTokens(t, tokens, "cluster foo wrong-token-value", true)
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401", rr.Code)
+		}
+		if rec.called {
+			t.Fatal("next handler should not have been called")
+		}
+		er := decodeErr(t, rr)
+		if er.Code != "EBADTOKEN" {
+			t.Fatalf("code = %q, want EBADTOKEN", er.Code)
+		}
+		want := `{"code":"EBADTOKEN","error":"authentication failed: invalid token"}`
+		if body := strings.TrimSpace(rr.Body.String()); body != want {
+			t.Fatalf("body = %s, want %s", body, want)
+		}
+	})
+
+	t.Run("right_token", func(t *testing.T) {
+		rr, rec := doAuthWithTokens(t, tokens, "cluster foo "+token, true)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rr.Code)
+		}
+		if !rec.called || rec.cluster != "foo" {
+			t.Fatalf("rec = %+v, want called with cluster=foo", rec)
+		}
+	})
+
+	t.Run("wrong_token_invalid_cluster_returns_400_not_401", func(t *testing.T) {
+		// Order pin: cluster-name validation happens before token
+		// comparison, so a bad cluster name masks a bad token.
+		rr, rec := doAuthWithTokens(t, tokens, "cluster foo/bar wrong", true)
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400", rr.Code)
+		}
+		if rec.called {
+			t.Fatal("next handler should not have been called")
+		}
+		er := decodeErr(t, rr)
+		if er.Code != "EBADCLUSTER" {
+			t.Fatalf("code = %q, want EBADCLUSTER", er.Code)
+		}
+	})
+
+	t.Run("token_prefix_of_real_token_rejected", func(t *testing.T) {
+		// Proves the comparison is a full hash compare, not a length-
+		// truncated/prefix match.
+		rr, _ := doAuthWithTokens(t, tokens, "cluster foo "+token[:len(token)-1], true)
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401", rr.Code)
+		}
+	})
+
+	t.Run("scheme_case_insensitive_with_token", func(t *testing.T) {
+		rr, rec := doAuthWithTokens(t, tokens, "CLUSTER foo "+token, true)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rr.Code)
+		}
+		if !rec.called || rec.cluster != "foo" {
+			t.Fatalf("rec = %+v, want called with cluster=foo", rec)
+		}
+	})
+}
+
+// TestCheckClusterAuth_MultipleTokens proves the rotation contract: both of
+// two configured tokens are accepted, a third (unconfigured) is rejected.
+func TestCheckClusterAuth_MultipleTokens(t *testing.T) {
+	const tokA = "aaaaaaaaaaaaaaaaaaaa"
+	const tokB = "bbbbbbbbbbbbbbbbbbbb"
+	const tokC = "cccccccccccccccccccc"
+	tokens := []string{tokA, tokB}
+
+	for _, tok := range []string{tokA, tokB} {
+		tok := tok
+		t.Run("accepts_"+tok, func(t *testing.T) {
+			rr, rec := doAuthWithTokens(t, tokens, "cluster foo "+tok, true)
+			if rr.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rr.Code)
+			}
+			if !rec.called || rec.cluster != "foo" {
+				t.Fatalf("rec = %+v, want called with cluster=foo", rec)
+			}
+		})
+	}
+
+	t.Run("rejects_unconfigured_third", func(t *testing.T) {
+		rr, rec := doAuthWithTokens(t, tokens, "cluster foo "+tokC, true)
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401", rr.Code)
+		}
+		if rec.called {
+			t.Fatal("next handler should not have been called")
+		}
+		er := decodeErr(t, rr)
+		if er.Code != "EBADTOKEN" {
+			t.Fatalf("code = %q, want EBADTOKEN", er.Code)
+		}
+	})
+}
+
+// TestCheckClusterAuth_ChiIntegration mirrors T13 with enforcement on:
+// every route (including unknown ones) is behind the auth check.
+func TestCheckClusterAuth_ChiIntegration(t *testing.T) {
+	const token = "chi-test-token-0123456789"
+
+	r := chi.NewRouter()
+	r.Use(httputil.CheckClusterAuth([]string{token}))
+	r.Get("/pos", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+	client := srv.Client()
+
+	cases := []struct {
+		name       string
+		path       string
+		auth       string
+		wantStatus int
+	}{
+		{"unknown_route_no_token", "/nope", "cluster foo", http.StatusUnauthorized},
+		{"unknown_route_with_token", "/nope", "cluster foo " + token, http.StatusNotFound},
+		{"pos_no_token", "/pos", "cluster foo", http.StatusUnauthorized},
+		{"pos_with_token", "/pos", "cluster foo " + token, http.StatusOK},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, srv.URL+tt.path, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", tt.auth)
+
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+
+			if resp.StatusCode != tt.wantStatus {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, tt.wantStatus)
+			}
+		})
+	}
+}
+
+// T16: TestTestingutilClient_ClusterFieldSendsAuth — was EXPECTED RED (defect
+// N1: testingutil.Client.Cluster used to be sent as a ?cluster= query param
+// the server never reads). Fixed by F-16 (S6): newRequest now builds the
+// Authorization header from Cluster (+ optional Token) directly.
+func TestTestingutilClient_ClusterFieldSendsAuth(t *testing.T) {
 	rec := &nextRecorder{}
 	srv := httptest.NewServer(httputil.CheckClusterNoAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rec.called = true

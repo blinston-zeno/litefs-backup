@@ -13,7 +13,12 @@ func Client() *client.Client {
 	}
 
 	cluster, _ := rootCmd.Flags().GetString("cluster")
-	client.Token = fmt.Sprintf("cluster %s", cluster)
+	token, _ := rootCmd.Flags().GetString("token")
+	if token != "" {
+		client.Token = fmt.Sprintf("cluster %s %s", cluster, token)
+	} else {
+		client.Token = fmt.Sprintf("cluster %s", cluster)
+	}
 
 	return client
 }

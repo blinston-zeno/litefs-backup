@@ -1,6 +1,9 @@
 package lfsb
 
-import "os"
+import (
+	"os"
+	"strings"
+)
 
 type Config struct {
 	// Path is the directory where litefs-backup should store its
@@ -19,6 +22,14 @@ type Config struct {
 	// SentryDSN is the sentry DSN to use.
 	// See: https://docs.sentry.io/concepts/key-terms/dsn-explainer/
 	SentryDSN string
+
+	// AuthTokens, when non-empty, enables shared-secret authentication.
+	// Requests must carry "Authorization: cluster <name> <token>" where
+	// <token> matches one of these. Multiple tokens allow zero-downtime
+	// rotation. When empty, authentication is disabled and any request
+	// naming a cluster is accepted (the historical, private-network-only
+	// behavior).
+	AuthTokens []string
 }
 
 func ConfigFromEnv() (*Config, error) {
@@ -55,6 +66,22 @@ func ConfigFromEnv() (*Config, error) {
 	c.S3Endpoint = os.Getenv("AWS_ENDPOINT_URL_S3")
 
 	c.SentryDSN = os.Getenv("SENTRY_DSN")
+
+	if env := os.Getenv("LFSB_AUTH_TOKEN"); env != "" {
+		for _, tok := range strings.Split(env, ",") {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				return nil, Errorf(ErrorTypeValidation, "EINVALIDCONFIG", "LFSB_AUTH_TOKEN contains an empty token")
+			}
+			if len(tok) < 16 {
+				return nil, Errorf(ErrorTypeValidation, "EINVALIDCONFIG", "LFSB_AUTH_TOKEN tokens must be at least 16 bytes")
+			}
+			if strings.ContainsAny(tok, " ,") {
+				return nil, Errorf(ErrorTypeValidation, "EINVALIDCONFIG", "LFSB_AUTH_TOKEN tokens must not contain spaces or commas")
+			}
+			c.AuthTokens = append(c.AuthTokens, tok)
+		}
+	}
 
 	return c, nil
 }

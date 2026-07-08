@@ -19,8 +19,16 @@ import (
 type Client struct {
 	baseURL url.URL
 
-	AuthToken  string
-	Cluster    string
+	// AuthToken, when set, is sent verbatim as the Authorization header,
+	// overriding Cluster/Token below. Prefer Cluster (+ Token) for new
+	// tests; this remains for tests exercising raw/malformed headers.
+	AuthToken string
+	Cluster   string
+	// Token is an optional auth secret appended to the cluster header
+	// (i.e. "cluster <Cluster> <Token>"), for exercising the shared-secret
+	// auth layer (LFSB_AUTH_TOKEN). Leave empty to send the legacy 2-part
+	// "cluster <Cluster>" header.
+	Token      string
 	ClusterID  string
 	HTTPClient *http.Client
 }
@@ -236,9 +244,6 @@ func (c *Client) DeleteDB(ctx context.Context, name string) error {
 // newRequest returns a new HTTP request with the given context & auth parameters.
 func (c *Client) newRequest(method, path string, q url.Values, body io.Reader) (*http.Request, error) {
 	qq := url.Values{}
-	if c.Cluster != "" {
-		qq.Set("cluster", c.Cluster)
-	}
 	for k := range q {
 		qq.Set(k, q.Get(k))
 	}
@@ -252,9 +257,19 @@ func (c *Client) newRequest(method, path string, q url.Values, body io.Reader) (
 		return nil, err
 	}
 
-	// Set the auth header if token is provided. Otherwise send without auth.
-	if c.AuthToken != "" {
+	// Build the Authorization header. The server only ever reads this
+	// header (a "?cluster=" query param, previously set above, was never
+	// read by the server - defect N1). AuthToken, when set, is a raw
+	// override for tests exercising malformed/legacy headers directly;
+	// otherwise Cluster (+ optional Token, for the shared-secret auth
+	// layer) builds the "cluster <name>[ <token>]" header.
+	switch {
+	case c.AuthToken != "":
 		req.Header.Set("Authorization", c.AuthToken)
+	case c.Cluster != "" && c.Token != "":
+		req.Header.Set("Authorization", "cluster "+c.Cluster+" "+c.Token)
+	case c.Cluster != "":
+		req.Header.Set("Authorization", "cluster "+c.Cluster)
 	}
 	if c.ClusterID != "" {
 		req.Header.Set("Litefs-Cluster-Id", c.ClusterID)

@@ -35,3 +35,7 @@ fly.toml
 .git/
 .github/
 .envrc
+
+# stray local sqlite/ltx fixtures — guard against context bloat / cache poisoning
+**/*.db
+**/*.ltx

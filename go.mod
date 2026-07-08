@@ -1,8 +1,6 @@
 module github.com/stephen/litefs-backup
 
-go 1.22.2
-
-toolchain go1.22.6
+go 1.23.0
 
 require (
 	github.com/amacneil/dbmate v1.16.2

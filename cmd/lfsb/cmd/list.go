@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"os"
+	"sort"
 
 	"github.com/spf13/cobra"
 )
@@ -17,8 +18,17 @@ var listCmd = &cobra.Command{
 			return err
 		}
 
+		// B6: pos is a map, so iteration order is nondeterministic. Sort by
+		// database name for stable, reproducible output.
+		names := make([]string, 0, len(pos))
+		for n := range pos {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+
 		var rows [][]string
-		for n, p := range pos {
+		for _, n := range names {
+			p := pos[n]
 			rows = append(rows, []string{n, p.TXID.String(), p.PostApplyChecksum.String()})
 		}
 

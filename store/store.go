@@ -309,6 +309,34 @@ func (s *Store) WriteTx(ctx context.Context, cluster, database string, r io.Read
 		opt = &WriteTxOptions{}
 	}
 
+	// Reading the incoming LTX stream must finish BEFORE we take the sqlite
+	// write lock (BeginImmediate) below. insertPages now streams pages from
+	// this reader instead of pre-buffering the whole page set (F1/F2), but if
+	// that reader is a slow/stalled network client, decoding it under the write
+	// lock would pin the lock for the duration of the stall and block every
+	// other writer to this store
+	// (TestConcurrency_WriteTx_StalledClientDoesNotBlockOthers). A local
+	// *os.File (RestoreToTx and StoreDatabase pass one) cannot stall, so decode
+	// it directly. Any other reader (e.g. the POST /db/upload request body) is
+	// first spooled to a temp file with a small fixed-size io.Copy buffer —
+	// bounded memory, still no full page-set buffer (F1/F2) — then decoded from
+	// local disk, where reads can't stall on the client.
+	if _, ok := r.(*os.File); !ok {
+		spool, err := s.createTemp("writetx-*.ltx")
+		if err != nil {
+			return ltx.Pos{}, fmt.Errorf("create spool temp: %w", err)
+		}
+		defer func() { _ = os.Remove(spool.Name()) }()
+		defer func() { _ = spool.Close() }()
+		if _, err := io.Copy(spool, r); err != nil {
+			return ltx.Pos{}, fmt.Errorf("spool ltx: %w", err)
+		}
+		if _, err := spool.Seek(0, io.SeekStart); err != nil {
+			return ltx.Pos{}, fmt.Errorf("seek spool: %w", err)
+		}
+		r = spool
+	}
+
 	dec := ltx.NewDecoder(r)
 	if err := dec.DecodeHeader(); err != nil {
 		return ltx.Pos{}, lfsb.Errorf(lfsb.ErrorTypeValidation, "EBADLTX", "decode header: %s", err)

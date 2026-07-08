@@ -46,11 +46,6 @@ type WriteTxOptions struct {
 	Timestamp      time.Time
 }
 
-type WriteTxPage struct {
-	Pgno uint32
-	Data []byte
-}
-
 func NewStore(config *lfsb.Config) *Store {
 	return &Store{
 		config:            config,
@@ -330,29 +325,6 @@ func (s *Store) WriteTx(ctx context.Context, cluster, database string, r io.Read
 		timestamp = opt.Timestamp.UTC()
 	}
 
-	var pages []*WriteTxPage
-	for {
-		var h ltx.PageHeader
-		data := make([]byte, hdr.PageSize)
-		if err := dec.DecodePage(&h, data); err == io.EOF {
-			break
-		} else if err != nil {
-			return ltx.Pos{}, lfsb.Errorf(lfsb.ErrorTypeValidation, "EBADLTX", "decode page: %s", err)
-		}
-
-		pages = append(pages, &WriteTxPage{
-			Pgno: h.Pgno,
-			Data: data,
-		})
-	}
-
-	// Read trailer once we've finished with pages. We'll attach the post-apply
-	// checksum to indicate that this is the final write of the batch.
-	if err := dec.Close(); err != nil {
-		return ltx.Pos{}, lfsb.Errorf(lfsb.ErrorTypeValidation, "EBADLTX", "close ltx decoder: %s", err)
-	}
-	trailerPostApplyChecksum := dec.Trailer().PostApplyChecksum
-
 	tx, err := sqliteutil.BeginImmediate(s.db)
 	if err != nil {
 		return ltx.Pos{}, err
@@ -416,11 +388,21 @@ func (s *Store) WriteTx(ctx context.Context, cluster, database string, r io.Read
 		return ltx.Pos{}, fmt.Errorf("create txn: %w", err)
 	}
 
-	// Inserting pages will return a rolling post apply checksum.
-	postApplyChecksum, err := insertPages(ctx, tx, db, txn, pages)
+	// Stream pages directly from the decoder into the database, inserting as
+	// we go rather than buffering the entire decoded page set in memory first
+	// (F1/F2: a multi-hundred-MB/GB LTX file used to require an equal amount
+	// of heap here). Returns a rolling post apply checksum.
+	postApplyChecksum, err := insertPages(ctx, tx, db, txn, dec)
 	if err != nil {
 		return ltx.Pos{}, fmt.Errorf("insert pages: %w", err)
 	}
+
+	// Read trailer once we've finished with pages. We'll attach the post-apply
+	// checksum to indicate that this is the final write of the batch.
+	if err := dec.Close(); err != nil {
+		return ltx.Pos{}, lfsb.Errorf(lfsb.ErrorTypeValidation, "EBADLTX", "close ltx decoder: %s", err)
+	}
+	trailerPostApplyChecksum := dec.Trailer().PostApplyChecksum
 
 	// Verify resulting checksum matches the incoming trailer's post-apply checksum.
 	if trailerPostApplyChecksum != postApplyChecksum {

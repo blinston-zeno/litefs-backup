@@ -421,7 +421,6 @@ func TestStore_EnforceRemoteRetention(t *testing.T) {
 	})
 
 	t.Run("UsesInjectedClock", func(t *testing.T) {
-		testingutil.SkipUntilFixed(t, "DEF-4: EnforceRemoteRetention computes its retention window from time.Now() instead of s.Now(), so it cannot be driven by the injected clock")
 		s, remoteDir := newRetentionStore(t, newLevels(time.Hour))
 		mustOpen(t, s)
 		now := time.Now()
@@ -435,7 +434,6 @@ func TestStore_EnforceRemoteRetention(t *testing.T) {
 	})
 
 	t.Run("StraddlingFileFailsSafe", func(t *testing.T) {
-		testingutil.SkipUntilFixed(t, "DEF-5: EnforceRemoteRetention's candidate filter (MinTXID<maxTXID) deletes a file whose range straddles maxTXID instead of failing safe, creating a gap")
 		s, remoteDir := newRetentionStore(t, newLevels(time.Hour))
 		mustOpen(t, s)
 		aged := time.Now().Add(-2 * time.Hour)

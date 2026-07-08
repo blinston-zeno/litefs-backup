@@ -107,7 +107,14 @@ func (s *Store) EnforceL0Retention(ctx context.Context, tx *sql.Tx, db *DB, maxT
 
 // EnforceRemoteRetention removes all files before a given TXID that are past the retention period.
 func (s *Store) EnforceRemoteRetention(ctx context.Context, cluster, database string, level int, maxTXID ltx.TXID) error {
-	t := time.Now()
+	start := time.Now()
+
+	// DEF-4: use the injected clock (s.Now), not the real wall clock, so
+	// this is consistent with the L0 retention path (EnforceL0Retention,
+	// driven by s.Now() at its call sites) and testable/drivable via a fake
+	// clock. start (real time.Now()) is kept separately, only for the
+	// elapsed-time debug log below.
+	t := s.Now()
 
 	// The snapshot level (CompactionLevelSnapshot) isn't part of s.Levels
 	// (see CompactionLevels doc); it has its own retention duration.
@@ -119,8 +126,14 @@ func (s *Store) EnforceRemoteRetention(ctx context.Context, cluster, database st
 
 	logger := s.dbLogger(cluster, database).With(slog.Int("level", level))
 
+	// DEF-5: a file is only a deletion candidate if its ENTIRE range is
+	// strictly before maxTXID (p.MaxTXID < maxTXID). Filtering on
+	// p.MinTXID < maxTXID instead would also match a file whose range
+	// straddles (or exactly covers up to) maxTXID, and deleting that file
+	// would remove data at/above maxTXID that nothing else retains -- a
+	// silent gap. Fail safe and never delete a straddling/covering file.
 	allPaths, err := FindStoragePaths(ctx, s.RemoteClient, cluster, database, level, func(p StoragePath) (bool, error) {
-		return p.MinTXID < maxTXID, nil
+		return p.MaxTXID < maxTXID, nil
 	})
 	if err != nil {
 		return fmt.Errorf("find storage paths: %w", err)
@@ -154,7 +167,7 @@ func (s *Store) EnforceRemoteRetention(ctx context.Context, cluster, database st
 			slog.String("min", deletedPaths[0].MinTXID.String()),
 			slog.String("max", deletedPaths[len(deletedPaths)-1].MaxTXID.String()),
 		),
-		slog.Duration("elapsed", time.Since(t)),
+		slog.Duration("elapsed", time.Since(start)),
 	)
 
 	return nil

@@ -15,7 +15,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/aws/aws-sdk-go/aws/awserr"
+	"github.com/aws/smithy-go"
 	lfsb "github.com/stephen/litefs-backup"
 	"github.com/stephen/litefs-backup/store"
 	"github.com/stephen/litefs-backup/store/s3"
@@ -31,6 +31,12 @@ func neutralizeAWSEnv(t *testing.T) {
 		"AWS_SESSION_TOKEN", "AWS_PROFILE", "AWS_SDK_LOAD_CONFIG",
 		"AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN",
 		"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+		// Region too: the docker/MinIO test harness sets AWS_REGION
+		// process-wide, so a test asserting "no region configured" must
+		// clear it explicitly rather than relying on it being unset.
+		// Subtests that need a region re-set it themselves right after
+		// calling this helper.
+		"AWS_REGION", "AWS_DEFAULT_REGION",
 	} {
 		t.Setenv(k, "")
 	}
@@ -40,15 +46,15 @@ func neutralizeAWSEnv(t *testing.T) {
 	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
 }
 
-// isAuthErrCode reports whether err is an awserr.Error with a code
+// isAuthErrCode reports whether err is a smithy API error with a code
 // indicating an S3-implementation-agnostic auth failure (bad/absent
 // signature or credentials).
 func isAuthErrCode(err error) bool {
-	var awsErr awserr.Error
-	if !errors.As(err, &awsErr) {
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) {
 		return false
 	}
-	switch awsErr.Code() {
+	switch apiErr.ErrorCode() {
 	case "SignatureDoesNotMatch", "InvalidAccessKeyId", "AccessDenied", "InvalidTokenId":
 		return true
 	default:
@@ -62,7 +68,7 @@ func isAuthErrCode(err error) bool {
 func cleanBucket(t *testing.T, endpoint string) {
 	t.Helper()
 	client := s3.NewStorageClient(&lfsb.Config{S3Bucket: Bucket, S3Endpoint: endpoint})
-	if err := client.Open(); err != nil {
+	if err := client.Open(context.Background()); err != nil {
 		t.Fatalf("cannot open cleanup client: %v", err)
 	}
 	defer func() { _ = client.Close() }()
@@ -105,7 +111,7 @@ func TestStorageClient_CredentialEnvE2E(t *testing.T) {
 	writeOnce := func(t *testing.T) error {
 		t.Helper()
 		client := s3.NewStorageClient(&lfsb.Config{S3Bucket: Bucket, S3Endpoint: endpoint})
-		if err := client.Open(); err != nil {
+		if err := client.Open(context.Background()); err != nil {
 			t.Fatalf("Open() error = %v", err)
 		}
 		defer func() { _ = client.Close() }()
@@ -158,7 +164,7 @@ func TestStorageClient_CredentialEnvE2E(t *testing.T) {
 	})
 
 	t.Run("PrecedenceFootGun_BadStandardOverridesGoodLegacy", func(t *testing.T) {
-		// FINDING (E2E proof of K3): correct documented (legacy) creds are
+		// FINDING (E2E proof): correct documented (legacy) creds are
 		// silently ignored when standard-name vars exist with different
 		// (here, wrong) values. This is the production incident shape: an
 		// EC2 AMI/user-data exports AWS_ACCESS_KEY_ID for another tool,
@@ -190,7 +196,7 @@ func TestStorageClient_CredentialEnvE2E(t *testing.T) {
 		t.Setenv("AWS_SECRET_ACCESS_KEY", "minioadmin")
 
 		client := s3.NewStorageClient(&lfsb.Config{S3Bucket: Bucket, S3Endpoint: endpoint})
-		if err := client.Open(); err == nil {
+		if err := client.Open(context.Background()); err == nil {
 			t.Fatal("expected Open() to fail fast without a region, got nil")
 		}
 	})
@@ -218,7 +224,7 @@ func TestStorageClient_CredentialEnvE2E(t *testing.T) {
 
 // TestStorageClient_Open_NoRegion_OpenShouldFail is the E2E twin of C12/K7
 // at the s3-client layer (see also
-// store/s3/s3_internal_test.go TestStorageClient_Open_FailsFastWithoutCredentials
+// store/s3/s3_internal_test.go TestStorageClient_Open_FailsFastWithoutRegion
 // for the offline unit-level version).
 //
 // FIXED (S6): Open() now fails fast with AWS_REGION unset, instead of
@@ -239,7 +245,7 @@ func TestStorageClient_Open_NoRegion_OpenShouldFail(t *testing.T) {
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "minioadmin")
 
 	client := s3.NewStorageClient(&lfsb.Config{S3Bucket: Bucket, S3Endpoint: endpoint})
-	if err := client.Open(); err == nil {
+	if err := client.Open(context.Background()); err == nil {
 		t.Fatal("expected Open() to return an error when AWS_REGION is unset, got nil")
 	}
 }

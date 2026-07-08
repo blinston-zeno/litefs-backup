@@ -22,12 +22,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/awserr"
-	"github.com/aws/aws-sdk-go/aws/credentials"
-	"github.com/aws/aws-sdk-go/aws/request"
-	"github.com/aws/aws-sdk-go/aws/session"
-	awss3 "github.com/aws/aws-sdk-go/service/s3"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go"
 	lfsb "github.com/stephen/litefs-backup"
 	"github.com/stephen/litefs-backup/store"
 	"github.com/stephen/litefs-backup/store/s3"
@@ -99,18 +98,18 @@ func TestS3RetryPolicy(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected error")
 		}
-		var awsErr awserr.Error
-		if !errors.As(err, &awsErr) {
-			t.Fatalf("expected awserr.Error, got %T: %v", err, err)
+		var apiErr smithy.APIError
+		if !errors.As(err, &apiErr) {
+			t.Fatalf("expected smithy.APIError, got %T: %v", err, err)
 		}
-		if got, want := awsErr.Code(), "InternalError"; got != want {
+		if got, want := apiErr.ErrorCode(), "InternalError"; got != want {
 			t.Fatalf("code=%q, want %q", got, want)
 		}
 		if errors.Is(err, os.ErrNotExist) {
 			t.Fatal("a 500 must not be mapped to os.ErrNotExist")
 		}
-		if got, want := proxy.Count(opGetObject), 4; got != want {
-			t.Fatalf("Count(GetObject)=%d, want %d (1 + DefaultRetryer's 3)", got, want)
+		if got, want := proxy.Count(opGetObject), 5; got != want {
+			t.Fatalf("Count(GetObject)=%d, want %d (1 + our retryer's 4, MaxAttempts=5)", got, want)
 		}
 	})
 
@@ -152,9 +151,9 @@ func TestS3RetryPolicy(t *testing.T) {
 
 		path := store.NewStoragePath("cluster", "db", 1, 1, 1)
 		_, err := client.OpenFile(context.Background(), path)
-		var awsErr awserr.Error
-		if !errors.As(err, &awsErr) || awsErr.Code() != "AccessDenied" {
-			t.Fatalf("expected AccessDenied awserr, got %v", err)
+		var apiErr smithy.APIError
+		if !errors.As(err, &apiErr) || apiErr.ErrorCode() != "AccessDenied" {
+			t.Fatalf("expected AccessDenied API error, got %v", err)
 		}
 		if got, want := proxy.Count(opGetObject), 1; got != want {
 			t.Fatalf("Count(GetObject)=%d, want %d (4xx must not burn retries)", got, want)
@@ -187,7 +186,7 @@ func TestS3RetryPolicy(t *testing.T) {
 				if err := tc.call(client); err == nil {
 					t.Fatal("expected error, got nil slice with no error")
 				}
-				if got, want := proxy.Count(opListObjectsV2), 4; got != want {
+				if got, want := proxy.Count(opListObjectsV2), 5; got != want {
 					t.Fatalf("Count(ListObjectsV2)=%d, want %d", got, want)
 				}
 			})
@@ -297,9 +296,8 @@ func TestS3Timeouts(t *testing.T) {
 		if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			t.Fatalf("expected ctx.Err()=DeadlineExceeded, got %v", ctx.Err())
 		}
-		var awsErr awserr.Error
-		if !errors.As(err, &awsErr) || awsErr.Code() != request.CanceledErrorCode {
-			t.Fatalf("expected %s awserr, got %v", request.CanceledErrorCode, err)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected an error wrapping context.DeadlineExceeded, got %v", err)
 		}
 	})
 
@@ -328,9 +326,8 @@ func TestS3Timeouts(t *testing.T) {
 		if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			t.Fatalf("expected ctx.Err()=DeadlineExceeded, got %v", ctx.Err())
 		}
-		var awsErr awserr.Error
-		if !errors.As(err, &awsErr) || awsErr.Code() != request.CanceledErrorCode {
-			t.Fatalf("expected %s awserr, got %v", request.CanceledErrorCode, err)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected an error wrapping context.DeadlineExceeded, got %v", err)
 		}
 	})
 
@@ -455,18 +452,19 @@ func make12MiBDeterministic() []byte {
 func assertNoPendingMultipartUploads(t *testing.T, backend *url.URL, key string) {
 	t.Helper()
 
-	sess, err := session.NewSession(&aws.Config{
-		Endpoint:         aws.String(backend.String()),
-		Region:           aws.String("us-east-1"),
-		S3ForcePathStyle: aws.Bool(true),
-		Credentials:      credentials.NewStaticCredentials("minioadmin", "minioadmin", ""),
-	})
+	cfg, err := awsconfig.LoadDefaultConfig(context.Background(),
+		awsconfig.WithRegion("us-east-1"),
+		awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("minioadmin", "minioadmin", "")),
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc := awss3.New(sess)
+	svc := awss3.NewFromConfig(cfg, func(o *awss3.Options) {
+		o.BaseEndpoint = aws.String(backend.String())
+		o.UsePathStyle = true
+	})
 
-	out, err := svc.ListMultipartUploadsWithContext(context.Background(), &awss3.ListMultipartUploadsInput{
+	out, err := svc.ListMultipartUploads(context.Background(), &awss3.ListMultipartUploadsInput{
 		Bucket: aws.String(Bucket),
 	})
 	if err != nil {
@@ -474,7 +472,7 @@ func assertNoPendingMultipartUploads(t *testing.T, backend *url.URL, key string)
 	}
 	for _, u := range out.Uploads {
 		if u.Key != nil && *u.Key == key {
-			t.Fatalf("found a pending (leaked) multipart upload for key %q (uploadId=%s)", key, aws.StringValue(u.UploadId))
+			t.Fatalf("found a pending (leaked) multipart upload for key %q (uploadId=%s)", key, aws.ToString(u.UploadId))
 		}
 	}
 }
@@ -624,7 +622,7 @@ func TestS3DeleteFiles(t *testing.T) {
 		if err := client.DeleteFiles(context.Background(), paths); err == nil {
 			t.Fatal("expected error")
 		}
-		if got, want := proxy.Count(opDeleteObjects), 4; got != want {
+		if got, want := proxy.Count(opDeleteObjects), 5; got != want {
 			t.Fatalf("Count(DeleteObjects)=%d, want %d", got, want)
 		}
 	})
@@ -924,7 +922,7 @@ func TestS3Metadata_Faults(t *testing.T) {
 
 	t.Run("DecodeStorageMetadataTable", func(t *testing.T) {
 		t.Run("MissingKeysYieldZeroFieldsNoError", func(t *testing.T) {
-			md, err := s3.DecodeStorageMetadata(map[string]*string{})
+			md, err := s3.DecodeStorageMetadata(map[string]string{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -933,14 +931,12 @@ func TestS3Metadata_Faults(t *testing.T) {
 			}
 		})
 		t.Run("BadTimestamp", func(t *testing.T) {
-			bad := "not-a-timestamp"
-			if _, err := s3.DecodeStorageMetadata(map[string]*string{"Timestamp": &bad}); err == nil {
+			if _, err := s3.DecodeStorageMetadata(map[string]string{"Timestamp": "not-a-timestamp"}); err == nil {
 				t.Fatal("expected error")
 			}
 		})
 		t.Run("BadHexChecksum", func(t *testing.T) {
-			bad := "not-hex"
-			if _, err := s3.DecodeStorageMetadata(map[string]*string{"Pre-Apply-Checksum": &bad}); err == nil {
+			if _, err := s3.DecodeStorageMetadata(map[string]string{"Pre-Apply-Checksum": "not-hex"}); err == nil {
 				t.Fatal("expected error")
 			}
 		})
@@ -969,7 +965,7 @@ func TestS3Metadata_Faults(t *testing.T) {
 		if errors.Is(err, os.ErrNotExist) {
 			t.Fatal("a 500 must not be mapped to os.ErrNotExist")
 		}
-		if got, want := proxy.Count(opHeadObject), 4; got != want {
+		if got, want := proxy.Count(opHeadObject), 5; got != want {
 			t.Fatalf("Count(HeadObject)=%d, want %d", got, want)
 		}
 	})
@@ -997,13 +993,9 @@ func TestS3Open_CredentialSurface(t *testing.T) {
 	proxy := newFaultProxy(t, nil)
 	client := s3.NewStorageClient(&lfsb.Config{S3Bucket: Bucket, S3Endpoint: proxy.URL()})
 
-	err := client.Open()
+	err := client.Open(context.Background())
 	if err == nil {
 		t.Fatal("expected Open() to fail fast with no credentials configured, got nil")
-	}
-	var awsErr awserr.Error
-	if !errors.As(err, &awsErr) || awsErr.Code() != "NoCredentialProviders" {
-		t.Fatalf("expected NoCredentialProviders awserr, got %v", err)
 	}
 	if got, want := proxy.Count(opListObjectsV2), 0; got != want {
 		t.Fatalf("Count(ListObjectsV2)=%d, want %d — credential failure must happen before any request is signed/sent", got, want)

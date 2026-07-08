@@ -131,7 +131,7 @@ func bootServer(t *testing.T, cfg *lfsb.Config) (*server.Server, error) {
 	t.Helper()
 
 	storageClient := s3.NewStorageClient(cfg)
-	if err := storageClient.Open(); err != nil {
+	if err := storageClient.Open(context.Background()); err != nil {
 		return nil, err
 	}
 

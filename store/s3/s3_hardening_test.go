@@ -27,10 +27,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/awserr"
-	"github.com/aws/aws-sdk-go/aws/session"
-	awss3 "github.com/aws/aws-sdk-go/service/s3"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 	lfsb "github.com/stephen/litefs-backup"
 	"github.com/stephen/litefs-backup/internal/testingutil"
 	"github.com/stephen/litefs-backup/store"
@@ -47,34 +48,31 @@ const noSuchBucket = "lfsb-does-not-exist"
 // Helpers
 // ---------------------------------------------------------------------
 
-// rawS3 builds a raw *awss3.S3 (aws-sdk-go) client from the same env the
+// rawS3 builds a raw *awss3.Client (aws-sdk-go-v2) from the same env the
 // StorageClient uses (AWS_ENDPOINT_URL_S3 + path-style), for planting junk
 // keys / foreign metadata that StorageClient itself cannot write.
-func rawS3(tb testing.TB) *awss3.S3 {
+func rawS3(tb testing.TB) *awss3.Client {
 	tb.Helper()
 
-	var opts []*aws.Config
-	if endpoint := os.Getenv("AWS_ENDPOINT_URL_S3"); endpoint != "" {
-		opts = append(opts, &aws.Config{
-			Endpoint:         aws.String(endpoint),
-			S3ForcePathStyle: aws.Bool(true),
-		})
-	}
-
-	sess, err := session.NewSession(opts...)
+	cfg, err := awsconfig.LoadDefaultConfig(context.Background())
 	if err != nil {
-		tb.Fatalf("cannot create aws session: %s", err)
+		tb.Fatalf("cannot load aws config: %s", err)
 	}
-	return awss3.New(sess)
+	return awss3.NewFromConfig(cfg, func(o *awss3.Options) {
+		if endpoint := os.Getenv("AWS_ENDPOINT_URL_S3"); endpoint != "" {
+			o.BaseEndpoint = aws.String(endpoint)
+			o.UsePathStyle = true
+		}
+	})
 }
 
 // putRawObject writes arbitrary key/body/user-metadata into Bucket. Used for
 // junk-tolerance and malformed-metadata cases. Cleaned up by
 // newOpenStorageClient's DeleteAll (it lists the whole bucket).
-func putRawObject(tb testing.TB, svc *awss3.S3, key, body string, meta map[string]*string) {
+func putRawObject(tb testing.TB, svc *awss3.Client, key, body string, meta map[string]string) {
 	tb.Helper()
 
-	if _, err := svc.PutObject(&awss3.PutObjectInput{
+	if _, err := svc.PutObject(context.Background(), &awss3.PutObjectInput{
 		Bucket:   aws.String(Bucket),
 		Key:      aws.String(key),
 		Body:     strings.NewReader(body),
@@ -94,7 +92,7 @@ func newOpenStorageClientForBucket(tb testing.TB, bucket string) *s3.StorageClie
 	}
 
 	client := s3.NewStorageClient(&lfsb.Config{S3Bucket: bucket, S3Endpoint: os.Getenv("AWS_ENDPOINT_URL_S3")})
-	if err := client.Open(); err != nil {
+	if err := client.Open(context.Background()); err != nil {
 		tb.Fatal(err)
 	}
 	tb.Cleanup(func() {
@@ -231,7 +229,7 @@ func TestStorageClient_Open(t *testing.T) {
 		t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
 
 		client := s3.NewStorageClient(&lfsb.Config{S3Bucket: "bkt"})
-		if err := client.Open(); err != nil {
+		if err := client.Open(context.Background()); err != nil {
 			t.Fatalf("Open(): %s", err)
 		}
 		if err := client.Close(); err != nil {
@@ -393,8 +391,6 @@ func TestStorageClient_Iterator_Validation(t *testing.T) {
 
 // A8
 func TestDecodeStorageMetadata(t *testing.T) {
-	str := func(s string) *string { return &s }
-
 	t.Run("NilMap", func(t *testing.T) {
 		md, err := s3.DecodeStorageMetadata(nil)
 		if err != nil {
@@ -406,7 +402,7 @@ func TestDecodeStorageMetadata(t *testing.T) {
 	})
 
 	t.Run("EmptyMap", func(t *testing.T) {
-		md, err := s3.DecodeStorageMetadata(map[string]*string{})
+		md, err := s3.DecodeStorageMetadata(map[string]string{})
 		if err != nil {
 			t.Fatalf("unexpected error: %s", err)
 		}
@@ -416,7 +412,7 @@ func TestDecodeStorageMetadata(t *testing.T) {
 	})
 
 	t.Run("PartialOnlyPageSize", func(t *testing.T) {
-		md, err := s3.DecodeStorageMetadata(map[string]*string{"Page-Size": str("4096")})
+		md, err := s3.DecodeStorageMetadata(map[string]string{"page-size": "4096"})
 		if err != nil {
 			t.Fatalf("unexpected error: %s", err)
 		}
@@ -426,32 +422,32 @@ func TestDecodeStorageMetadata(t *testing.T) {
 	})
 
 	t.Run("BadPageSize", func(t *testing.T) {
-		if _, err := s3.DecodeStorageMetadata(map[string]*string{"Page-Size": str("abc")}); err == nil {
+		if _, err := s3.DecodeStorageMetadata(map[string]string{"page-size": "abc"}); err == nil {
 			t.Fatal("expected error")
 		}
 	})
 
 	t.Run("PageSizeOverflow", func(t *testing.T) {
-		if _, err := s3.DecodeStorageMetadata(map[string]*string{"Page-Size": str("4294967296")}); err == nil {
+		if _, err := s3.DecodeStorageMetadata(map[string]string{"page-size": "4294967296"}); err == nil {
 			t.Fatal("expected error")
 		}
 	})
 
 	t.Run("BadCommit", func(t *testing.T) {
-		if _, err := s3.DecodeStorageMetadata(map[string]*string{"Commit": str("-1")}); err == nil {
+		if _, err := s3.DecodeStorageMetadata(map[string]string{"commit": "-1"}); err == nil {
 			t.Fatal("expected error")
 		}
 	})
 
 	t.Run("BadTimestamp", func(t *testing.T) {
-		if _, err := s3.DecodeStorageMetadata(map[string]*string{"Timestamp": str("not-a-time")}); err == nil {
+		if _, err := s3.DecodeStorageMetadata(map[string]string{"timestamp": "not-a-time"}); err == nil {
 			t.Fatal("expected error")
 		}
 	})
 
 	// documents foreign-writer zone handling.
 	t.Run("TimestampWithOffset", func(t *testing.T) {
-		md, err := s3.DecodeStorageMetadata(map[string]*string{"Timestamp": str("2000-01-01T05:00:00.000+05:00")})
+		md, err := s3.DecodeStorageMetadata(map[string]string{"timestamp": "2000-01-01T05:00:00.000+05:00"})
 		if err != nil {
 			t.Fatalf("unexpected error: %s", err)
 		}
@@ -462,19 +458,19 @@ func TestDecodeStorageMetadata(t *testing.T) {
 	})
 
 	t.Run("BadPreApplyChecksum", func(t *testing.T) {
-		if _, err := s3.DecodeStorageMetadata(map[string]*string{"Pre-Apply-Checksum": str("zz")}); err == nil {
+		if _, err := s3.DecodeStorageMetadata(map[string]string{"pre-apply-checksum": "zz"}); err == nil {
 			t.Fatal("expected error")
 		}
 	})
 
 	t.Run("ChecksumOverflow", func(t *testing.T) {
-		if _, err := s3.DecodeStorageMetadata(map[string]*string{"Post-Apply-Checksum": str("1ffffffffffffffff")}); err == nil {
+		if _, err := s3.DecodeStorageMetadata(map[string]string{"post-apply-checksum": "1ffffffffffffffff"}); err == nil {
 			t.Fatal("expected error")
 		}
 	})
 
 	t.Run("MaxChecksum", func(t *testing.T) {
-		md, err := s3.DecodeStorageMetadata(map[string]*string{"Pre-Apply-Checksum": str("ffffffffffffffff")})
+		md, err := s3.DecodeStorageMetadata(map[string]string{"pre-apply-checksum": "ffffffffffffffff"})
 		if err != nil {
 			t.Fatalf("unexpected error: %s", err)
 		}
@@ -488,10 +484,10 @@ func TestDecodeStorageMetadata(t *testing.T) {
 	// Timestamp, Pre-Apply-Checksum, Post-Apply-Checksum) wins, but later
 	// fields are still parsed and assigned.
 	t.Run("FirstErrorWins", func(t *testing.T) {
-		md, err := s3.DecodeStorageMetadata(map[string]*string{
-			"Page-Size": str("abc"),
-			"Commit":    str("def"),
-			"Timestamp": str("2000-01-01T00:00:00.000Z"),
+		md, err := s3.DecodeStorageMetadata(map[string]string{
+			"page-size": "abc",
+			"commit":    "def",
+			"timestamp": "2000-01-01T00:00:00.000Z",
 		})
 		if err == nil {
 			t.Fatal("expected error")
@@ -502,16 +498,47 @@ func TestDecodeStorageMetadata(t *testing.T) {
 		}
 	})
 
-	// documents: exact-match lookup; safe only because Go canonicalizes
-	// x-amz-meta-* headers to Page-Size form.
-	t.Run("CaseSensitiveKeys", func(t *testing.T) {
-		md, err := s3.DecodeStorageMetadata(map[string]*string{"page-size": str("4096")})
+	// F-14: v2 lowercases every user-metadata key it returns, and old
+	// objects written by the v1 binary carry HTTP-canonicalized
+	// "Page-Size"-style keys. DecodeStorageMetadata must accept ANY casing
+	// so both a v2-written object and an old v1-written one round-trip
+	// correctly - a case-sensitive lookup here would silently return a
+	// zero-value StorageMetadata with a nil error (see s3.go's doc comment
+	// on DecodeStorageMetadata).
+	t.Run("CaseInsensitiveKeys", func(t *testing.T) {
+		for _, key := range []string{"page-size", "Page-Size", "PAGE-SIZE", "pAgE-sIzE"} {
+			md, err := s3.DecodeStorageMetadata(map[string]string{key: "4096"})
+			if err != nil {
+				t.Fatalf("key %q: unexpected error: %s", key, err)
+			}
+			if md.PageSize != 4096 {
+				t.Fatalf("key %q: PageSize=%d, want 4096", key, md.PageSize)
+			}
+		}
+	})
+
+	// A v1-written object's full header set (v1's canonical casing) must
+	// decode identically to the lowercase form - the actual wire-compat
+	// contract described in design-aws-sdk-v2.md §2.7.
+	t.Run("V1CasingRoundTrip", func(t *testing.T) {
+		md, err := s3.DecodeStorageMetadata(map[string]string{
+			"Page-Size":           "512",
+			"Commit":              "7",
+			"Timestamp":           "2000-01-01T00:00:00.000Z",
+			"Pre-Apply-Checksum":  "0000000000000001",
+			"Post-Apply-Checksum": "0000000000000002",
+		})
 		if err != nil {
 			t.Fatalf("unexpected error: %s", err)
 		}
-		if !md.IsZero() {
-			t.Fatalf("expected zero metadata (lowercase key must not match), got %#v", md)
+		want := store.StorageMetadata{
+			PageSize:          512,
+			Commit:            7,
+			Timestamp:         time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC),
+			PreApplyChecksum:  1,
+			PostApplyChecksum: 2,
 		}
+		assertMetadataEqual(t, md, want)
 	})
 }
 
@@ -536,11 +563,11 @@ func TestEncodeStorageMetadata_RoundTrip(t *testing.T) {
 			PostApplyChecksum: ltx.Checksum(uint64(math.MaxUint64)),
 		}
 		m := s3.EncodeStorageMetadata(md)
-		if got, want := *m["Page-Size"], "4294967295"; got != want {
-			t.Fatalf("Page-Size=%q, want %q", got, want)
+		if got, want := m["page-size"], "4294967295"; got != want {
+			t.Fatalf("page-size=%q, want %q", got, want)
 		}
-		if got, want := *m["Pre-Apply-Checksum"], "ffffffffffffffff"; got != want {
-			t.Fatalf("Pre-Apply-Checksum=%q, want %q", got, want)
+		if got, want := m["pre-apply-checksum"], "ffffffffffffffff"; got != want {
+			t.Fatalf("pre-apply-checksum=%q, want %q", got, want)
 		}
 
 		got, err := s3.DecodeStorageMetadata(m)
@@ -554,8 +581,8 @@ func TestEncodeStorageMetadata_RoundTrip(t *testing.T) {
 	t.Run("SubMillisecondTruncation", func(t *testing.T) {
 		md := store.StorageMetadata{Timestamp: time.Date(2000, time.January, 1, 0, 0, 0, 123456789, time.UTC)}
 		m := s3.EncodeStorageMetadata(md)
-		if got := *m["Timestamp"]; !strings.HasSuffix(got, ".123Z") {
-			t.Fatalf("Timestamp=%q, want suffix %q", got, ".123Z")
+		if got := m["timestamp"]; !strings.HasSuffix(got, ".123Z") {
+			t.Fatalf("timestamp=%q, want suffix %q", got, ".123Z")
 		}
 
 		got, err := s3.DecodeStorageMetadata(m)
@@ -765,12 +792,12 @@ func TestStorageClient_OpenFile_NoSuchBucketIsNotNotExist(t *testing.T) {
 		t.Fatalf("expected a non-NotExist error, got: %v", err)
 	}
 
-	var awsErr awserr.Error
-	if !errors.As(err, &awsErr) {
-		t.Fatalf("expected an awserr.Error, got %T: %v", err, err)
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("expected a smithy.APIError, got %T: %v", err, err)
 	}
-	if got, want := awsErr.Code(), awss3.ErrCodeNoSuchBucket; got != want {
-		t.Fatalf("Code()=%q, want %q", got, want)
+	if got, want := apiErr.ErrorCode(), (&types.NoSuchBucket{}).ErrorCode(); got != want {
+		t.Fatalf("ErrorCode()=%q, want %q", got, want)
 	}
 }
 
@@ -809,7 +836,7 @@ func TestStorageClient_Metadata_MalformedForeignMetadata(t *testing.T) {
 	svc := rawS3(t)
 
 	key := "cluster0/database0/1/0000000000000001-0000000000000001.ltx"
-	putRawObject(t, svc, key, "x", map[string]*string{"Page-Size": aws.String("banana")})
+	putRawObject(t, svc, key, "x", map[string]string{"Page-Size": "banana"})
 
 	md, err := client.Metadata(context.Background(), store.NewStoragePath("cluster0", "database0", 1, 1, 1))
 	if err == nil {
@@ -881,15 +908,18 @@ func TestStorageClient_Databases_SkipsInvalidNames(t *testing.T) {
 	}
 }
 
-// B5e — [EXPECTED-FAIL if MinIO accepts the double-slash key — defect D3]
+// B5e — FIXED (F-03): Databases() used to derive a database name via
+// path.Base, which collapses a degenerate ("cluster0//...") CommonPrefix
+// down to the cluster's own name, fabricating a phantom database. The v2
+// port derives the segment by trimming the exact requested prefix instead
+// (store/s3/s3.go trimPathSegment), so this is now a plain regression guard
+// rather than an XFAIL.
 func TestStorageClient_Databases_DoubleSlashPhantom(t *testing.T) {
-	testingutil.SkipUntilFixed(t, "F-03: phantom database from double-slash foreign key cluster0//... (defect D3, low severity)")
-
 	client := newOpenStorageClient(t)
 	svc := rawS3(t)
 
 	key := "cluster0//1/0000000000000001-0000000000000001.ltx"
-	if _, err := svc.PutObject(&awss3.PutObjectInput{
+	if _, err := svc.PutObject(context.Background(), &awss3.PutObjectInput{
 		Bucket: aws.String(Bucket),
 		Key:    aws.String(key),
 		Body:   strings.NewReader("x"),
@@ -903,7 +933,7 @@ func TestStorageClient_Databases_DoubleSlashPhantom(t *testing.T) {
 	// key. In that case the phantom-database mechanism this case targets
 	// cannot occur here at all — skip rather than let the assertion below
 	// pass vacuously.
-	listOut, err := svc.ListObjectsV2(&awss3.ListObjectsV2Input{
+	listOut, err := svc.ListObjectsV2(context.Background(), &awss3.ListObjectsV2Input{
 		Bucket: aws.String(Bucket),
 		Prefix: aws.String("cluster0"),
 	})
@@ -1194,9 +1224,9 @@ func TestStorageClient_Iterator_FetchErrorDelivered(t *testing.T) {
 	if nextErr == nil {
 		t.Fatal("expected error")
 	}
-	var awsErr awserr.Error
-	if !errors.As(nextErr, &awsErr) || awsErr.Code() != awss3.ErrCodeNoSuchBucket {
-		t.Fatalf("expected a NoSuchBucket awserr in the chain, got: %v", nextErr)
+	var apiErr smithy.APIError
+	if !errors.As(nextErr, &apiErr) || apiErr.ErrorCode() != (&types.NoSuchBucket{}).ErrorCode() {
+		t.Fatalf("expected a NoSuchBucket API error in the chain, got: %v", nextErr)
 	}
 
 	// The error was consumed by NextStoragePath above, so the goroutine's

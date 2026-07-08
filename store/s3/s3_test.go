@@ -243,22 +243,25 @@ func TestEncodeStorageMetadata(t *testing.T) {
 		PostApplyChecksum: 4000,
 	}
 
-	// Verify all fields encode correctly.
+	// Verify all fields encode correctly. Keys are lowercase (F-14): v2
+	// lowercases every user-metadata key it hands back, so encoding in
+	// lowercase keeps the encode/decode round trip stable and matches what
+	// Metadata() actually observes after a v2 write.
 	m := s3.EncodeStorageMetadata(md)
-	if got, want := *m["Page-Size"], "4096"; got != want {
-		t.Fatalf("Page-Size=%q, want %q", got, want)
+	if got, want := m["page-size"], "4096"; got != want {
+		t.Fatalf("page-size=%q, want %q", got, want)
 	}
-	if got, want := *m["Commit"], "1000"; got != want {
-		t.Fatalf("Commit=%q, want %q", got, want)
+	if got, want := m["commit"], "1000"; got != want {
+		t.Fatalf("commit=%q, want %q", got, want)
 	}
-	if got, want := *m["Timestamp"], "2000-01-01T00:00:00.123Z"; got != want {
-		t.Fatalf("Timestamp=%q, want %q", got, want)
+	if got, want := m["timestamp"], "2000-01-01T00:00:00.123Z"; got != want {
+		t.Fatalf("timestamp=%q, want %q", got, want)
 	}
-	if got, want := *m["Pre-Apply-Checksum"], "0000000000000bb8"; got != want {
-		t.Fatalf("Pre-Apply-Checksum=%q, want %q", got, want)
+	if got, want := m["pre-apply-checksum"], "0000000000000bb8"; got != want {
+		t.Fatalf("pre-apply-checksum=%q, want %q", got, want)
 	}
-	if got, want := *m["Post-Apply-Checksum"], "0000000000000fa0"; got != want {
-		t.Fatalf("Post-Apply-Checksum=%q, want %q", got, want)
+	if got, want := m["post-apply-checksum"], "0000000000000fa0"; got != want {
+		t.Fatalf("post-apply-checksum=%q, want %q", got, want)
 	}
 
 	// Verify that we can decode back to the original metadata.
@@ -412,7 +415,7 @@ func newStorageClient(tb testing.TB) *s3.StorageClient {
 func newOpenStorageClient(tb testing.TB) *s3.StorageClient {
 	tb.Helper()
 	client := newStorageClient(tb)
-	if err := client.Open(); err != nil {
+	if err := client.Open(context.Background()); err != nil {
 		tb.Fatal(err)
 	}
 

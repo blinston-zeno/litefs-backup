@@ -21,6 +21,7 @@ package s3_test
 // a listing. There's no way to inject a panic through the public API without
 // production code changes, so this is a hardening review item, not a test.
 import (
+	"context"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -40,17 +41,23 @@ import (
 	"github.com/stephen/litefs-backup/store/s3"
 )
 
-// The AWS SDK v1 defaults to http.DefaultClient (aws/defaults.Config), whose
+// v1's session defaulted to http.DefaultClient (aws/defaults.Config), whose
 // Transport is nil and therefore falls back to http.DefaultTransport at
-// request time. Disable keep-alives on it so idle-connection readLoop /
-// writeLoop goroutines don't linger past a request and pollute the
-// goroutine-leak assertions used throughout this file (they're not iterator
-// leaks — they're normal HTTP connection-pool housekeeping that just happens
-// to still be alive at the moment we sample runtime.NumGoroutine()).
+// request time - so mutating that process-global transport was enough to
+// disable keep-alives for every v1 S3 client in the test binary. v2's
+// Open() always builds its own private http.Client/Transport (store/s3/s3.go
+// §Open), so that global mutation no longer reaches it; s3.
+// SetDisableKeepAlivesForTesting is the v2-shaped replacement. Either way,
+// the goal is the same: idle-connection readLoop/writeLoop goroutines must
+// not linger past a request and pollute the goroutine-leak assertions used
+// throughout this file (they're not iterator leaks — they're normal HTTP
+// connection-pool housekeeping that just happens to still be alive at the
+// moment we sample runtime.NumGoroutine()).
 func init() {
 	if t, ok := http.DefaultTransport.(*http.Transport); ok {
 		t.DisableKeepAlives = true
 	}
+	s3.SetDisableKeepAlivesForTesting(true)
 }
 
 // s3Op identifies an S3 REST operation as classified from an incoming HTTP
@@ -554,7 +561,7 @@ func newFaultS3Client(t *testing.T, p *faultProxy) *s3.StorageClient {
 	t.Setenv("AWS_CONFIG_FILE", emptyCredsFile(t))
 
 	client := s3.NewStorageClient(&lfsb.Config{S3Bucket: Bucket, S3Endpoint: p.URL()})
-	if err := client.Open(); err != nil {
+	if err := client.Open(context.Background()); err != nil {
 		t.Fatalf("cannot open fault-backed s3 client: %s", err)
 	}
 	t.Cleanup(func() { _ = client.Close() })

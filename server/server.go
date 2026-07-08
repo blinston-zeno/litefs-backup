@@ -17,7 +17,7 @@ import (
 
 func Run(ctx context.Context, config *lfsb.Config) (*Server, error) {
 	storageClient := s3.NewStorageClient(config)
-	if err := storageClient.Open(); err != nil {
+	if err := storageClient.Open(ctx); err != nil {
 		return nil, err
 	}
 

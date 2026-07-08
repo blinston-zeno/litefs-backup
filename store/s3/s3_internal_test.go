@@ -1,13 +1,10 @@
 package s3
 
 import (
-	"errors"
+	"context"
 	"path/filepath"
-	"strings"
 	"testing"
 
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/awserr"
 	lfsb "github.com/stephen/litefs-backup"
 )
 
@@ -22,6 +19,12 @@ func neutralizeAWSEnv(t *testing.T) {
 		"AWS_SESSION_TOKEN", "AWS_PROFILE", "AWS_SDK_LOAD_CONFIG",
 		"AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN",
 		"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+		// Region too: the docker/MinIO test harness sets AWS_REGION
+		// process-wide, so a test asserting "no region configured" must
+		// clear it explicitly rather than relying on it being unset.
+		// Subtests that need a region re-set it themselves right after
+		// calling this helper.
+		"AWS_REGION", "AWS_DEFAULT_REGION",
 	} {
 		t.Setenv(k, "")
 	}
@@ -29,15 +32,14 @@ func neutralizeAWSEnv(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(dir, "nonexistent-credentials"))
 	t.Setenv("AWS_CONFIG_FILE", filepath.Join(dir, "nonexistent-config"))
-	// Kill the IMDS fallback (fast, deterministic NoCredentialProviders offline & on EC2).
+	// Kill the IMDS fallback (fast, deterministic offline & on EC2).
 	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
 }
 
 // TestStorageClient_Open_EndpointPathStyle pins the path-style toggle:
 // iff Config.S3Endpoint is set, Open() forces path-style addressing and
-// points the client at that custom endpoint on BOTH the raw service client
-// and the multipart uploader. session.NewSession + s3.New make no network
-// calls, so this is a pure offline unit test.
+// points the client's BaseEndpoint at it. LoadDefaultConfig + NewFromConfig
+// make no network calls, so this is a pure offline unit test.
 func TestStorageClient_Open_EndpointPathStyle(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
@@ -51,38 +53,57 @@ func TestStorageClient_Open_EndpointPathStyle(t *testing.T) {
 			t.Setenv("AWS_REGION", "us-east-1")
 			t.Setenv("AWS_ACCESS_KEY_ID", "id")
 			t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
+			// Unlike neutralizeAWSEnv (which deliberately leaves
+			// AWS_ENDPOINT_URL_S3 alone for other tests' benefit - see
+			// s3_credentials_test.go), this subtest specifically wants a
+			// hermetic "no endpoint configured anywhere" scenario, so it
+			// must clear it explicitly: the docker/MinIO test harness sets
+			// AWS_ENDPOINT_URL_S3 process-wide, which v2 (unlike v1) reads
+			// natively even without our own explicit Config.S3Endpoint.
+			t.Setenv("AWS_ENDPOINT_URL_S3", "")
 
 			c := NewStorageClient(&lfsb.Config{S3Bucket: "b", S3Endpoint: tt.endpoint})
-			if err := c.Open(); err != nil {
+			if err := c.Open(context.Background()); err != nil {
 				t.Fatalf("Open() error = %v", err)
 			}
 
-			pathStyle := aws.BoolValue(c.svc.Config.S3ForcePathStyle)
+			opts := c.svc.Options()
 			switch tt.endpoint {
 			case "":
-				if pathStyle {
-					t.Fatal("S3ForcePathStyle=true, want false for default AWS endpoint")
+				if opts.UsePathStyle {
+					t.Fatal("UsePathStyle=true, want false for default AWS endpoint")
 				}
-				if !strings.Contains(c.svc.ClientInfo.Endpoint, "amazonaws.com") {
-					t.Fatalf("ClientInfo.Endpoint=%q, want it to contain amazonaws.com", c.svc.ClientInfo.Endpoint)
+				if opts.BaseEndpoint != nil {
+					t.Fatalf("BaseEndpoint=%v, want nil for default AWS endpoint", *opts.BaseEndpoint)
 				}
 			default:
-				if !pathStyle {
-					t.Fatal("S3ForcePathStyle=false, want true for custom endpoint")
+				if !opts.UsePathStyle {
+					t.Fatal("UsePathStyle=false, want true for custom endpoint")
 				}
-				if c.svc.ClientInfo.Endpoint != tt.endpoint {
-					t.Fatalf("ClientInfo.Endpoint=%q, want %q", c.svc.ClientInfo.Endpoint, tt.endpoint)
+				if opts.BaseEndpoint == nil || *opts.BaseEndpoint != tt.endpoint {
+					t.Fatalf("BaseEndpoint=%v, want %q", opts.BaseEndpoint, tt.endpoint)
 				}
 			}
 		})
 	}
 
-	// EnvEndpointIgnoredBySDK proves that aws-sdk-go v1's session does NOT
-	// itself read AWS_ENDPOINT_URL_S3 - the only path from that env var to
-	// the client is ConfigFromEnv -> Config.S3Endpoint. v1 predates the
-	// SDK-native endpoint-env support that later SDKs have. This documents
-	// why the config plumbing (not the env var alone) is load-bearing.
-	t.Run("EnvEndpointIgnoredBySDK", func(t *testing.T) {
+	// EnvEndpointNotForcedToPathStyleWithoutExplicitConfig documents a
+	// deliberate v1->v2 behavior change: v1's session never read
+	// AWS_ENDPOINT_URL_S3 at all (the only path from that env var to the
+	// client was config.go's explicit Config.S3Endpoint plumbing). v2's
+	// config loader DOES natively resolve the service-specific
+	// AWS_ENDPOINT_URL_S3 env var (verified empirically: it lands in
+	// Options().BaseEndpoint even when our own code never sets it) - but
+	// UsePathStyle stays false unless our Open() forces it, which it only
+	// does when Config.S3Endpoint is explicitly non-empty. This is why that
+	// explicit plumbing stays load-bearing in v2 too (§2.3 rationale):
+	// path-style must travel WITH the endpoint override, and a bare env var
+	// alone would silently produce a virtual-hosted-style request that many
+	// S3-compatible endpoints (MinIO) 404 on. ConfigFromEnv (config.go)
+	// always copies AWS_ENDPOINT_URL_S3 into Config.S3Endpoint, so
+	// production is never exposed to this gap - only a caller that builds
+	// Config by hand while leaving S3Endpoint blank would be.
+	t.Run("EnvEndpointNotForcedToPathStyleWithoutExplicitConfig", func(t *testing.T) {
 		neutralizeAWSEnv(t)
 		t.Setenv("AWS_REGION", "us-east-1")
 		t.Setenv("AWS_ACCESS_KEY_ID", "id")
@@ -90,21 +111,19 @@ func TestStorageClient_Open_EndpointPathStyle(t *testing.T) {
 		t.Setenv("AWS_ENDPOINT_URL_S3", "http://sneaky:9000")
 
 		c := NewStorageClient(&lfsb.Config{S3Bucket: "b", S3Endpoint: ""})
-		if err := c.Open(); err != nil {
+		if err := c.Open(context.Background()); err != nil {
 			t.Fatalf("Open() error = %v", err)
 		}
 
-		if strings.Contains(c.svc.ClientInfo.Endpoint, "sneaky") {
-			t.Fatalf("ClientInfo.Endpoint=%q leaked AWS_ENDPOINT_URL_S3; SDK v1 should ignore it", c.svc.ClientInfo.Endpoint)
-		}
-		if !strings.Contains(c.svc.ClientInfo.Endpoint, "amazonaws.com") {
-			t.Fatalf("ClientInfo.Endpoint=%q, want it to contain amazonaws.com", c.svc.ClientInfo.Endpoint)
+		opts := c.svc.Options()
+		if opts.UsePathStyle {
+			t.Fatal("UsePathStyle=true, want false: only the explicit Config.S3Endpoint path forces it")
 		}
 	})
 
 	// UploaderSharesClient pins that path-style (and any other client
-	// config) applies to multipart uploads too, since the uploader shares
-	// the same underlying *s3.S3 client.
+	// config) applies to multipart uploads too, since the uploader is built
+	// directly from the path-style-configured client.
 	t.Run("UploaderSharesClient", func(t *testing.T) {
 		neutralizeAWSEnv(t)
 		t.Setenv("AWS_REGION", "us-east-1")
@@ -112,7 +131,7 @@ func TestStorageClient_Open_EndpointPathStyle(t *testing.T) {
 		t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
 
 		c := NewStorageClient(&lfsb.Config{S3Bucket: "b", S3Endpoint: "http://minio.example:9000"})
-		if err := c.Open(); err != nil {
+		if err := c.Open(context.Background()); err != nil {
 			t.Fatalf("Open() error = %v", err)
 		}
 
@@ -120,24 +139,22 @@ func TestStorageClient_Open_EndpointPathStyle(t *testing.T) {
 			t.Fatal("uploader is nil")
 		}
 		if c.uploader.S3 != c.svc {
-			t.Fatalf("uploader.S3 != c.svc; uploader does not share the path-style-configured client")
+			t.Fatal("uploader.S3 != c.svc; uploader does not share the path-style-configured client")
 		}
 	})
 }
 
 // TestStorageClient_Open_CredentialResolution is the unit-level half of the
-// credential-bug investigation (see spec §0.2). Each subtest is fully
-// offline: env/static providers never hit the network, and IMDS is disabled
-// by neutralizeAWSEnv. AWS_REGION is set on every subtest (a value Open()
-// now requires per C12/S6) so this test exercises credential resolution
-// specifically, independent of the region check.
+// credential-bug investigation (see specs/config-env.md §0.2). Each subtest
+// is fully offline: env/static providers never hit the network, and IMDS is
+// disabled by neutralizeAWSEnv. AWS_REGION is set on every subtest (a value
+// Open() now requires per C12/S6/K7) so this test exercises credential
+// resolution specifically, independent of the region check.
 func TestStorageClient_Open_CredentialResolution(t *testing.T) {
 	for _, tt := range []struct {
 		name       string
 		env        map[string]string
-		wantErr    bool
-		wantErrTyp string // awserr code, if wantErr
-		openErr    bool   // if true, wantErrTyp is asserted against Open()'s own error (K7), not a post-Open Credentials.Get() call
+		wantErr    bool // if true, Open() itself must fail (K7)
 		wantKeyID  string
 		wantSecret string
 	}{
@@ -151,10 +168,9 @@ func TestStorageClient_Open_CredentialResolution(t *testing.T) {
 			wantSecret: "std-secret",
 		},
 		{
-			// Empirically settles the suspected bug: the README-documented
-			// names DO resolve under aws-sdk-go v1.55.5 via
-			// EnvProvider/envConfig fallback (see spec §0.2). This is a
-			// refutation, not a fix target - do not "fix" the names.
+			// F-17: the README-documented legacy names must keep working -
+			// v2's own env provider does NOT fall back to them (unlike
+			// v1), so credentialOptions() supplies a static provider.
 			name: "LegacyNamesOnly_READMEStyle",
 			env: map[string]string{
 				"AWS_ACCESS_KEY": "leg-id",
@@ -164,12 +180,10 @@ func TestStorageClient_Open_CredentialResolution(t *testing.T) {
 			wantSecret: "leg-secret",
 		},
 		{
-			// FINDING: precedence foot-gun. When both name-pairs are set,
-			// the standard names silently win over the documented ones -
-			// e.g. a stray AWS_ACCESS_KEY_ID in a shell profile or EC2
-			// user-data overrides the operator's configured
-			// AWS_ACCESS_KEY. See S4 (s3_credentials_test.go) for the E2E
-			// blast radius.
+			// Precedence: standard names win over legacy when both
+			// name-pairs are set - e.g. a stray AWS_ACCESS_KEY_ID in a
+			// shell profile or EC2 user-data overrides the operator's
+			// configured (legacy) AWS_ACCESS_KEY.
 			name: "BothSet_StandardWins",
 			env: map[string]string{
 				"AWS_ACCESS_KEY_ID":     "std-id",
@@ -181,9 +195,33 @@ func TestStorageClient_Open_CredentialResolution(t *testing.T) {
 			wantSecret: "std-secret",
 		},
 		{
-			// Surprising but pinned: each field (id/secret) resolves
-			// independently, so a mismatched pair across the two naming
-			// schemes is possible.
+			// Empty string is skipped by credentialOptions' presence check,
+			// not treated as "set" - it must not mask the legacy fallback.
+			name: "EmptyStandardDoesNotMaskLegacy",
+			env: map[string]string{
+				"AWS_ACCESS_KEY_ID": "",
+				"AWS_ACCESS_KEY":    "leg-id",
+				"AWS_SECRET_KEY":    "leg-secret",
+			},
+			wantKeyID:  "leg-id",
+			wantSecret: "leg-secret",
+		},
+		{
+			// FINDING, empirically verified against the pinned
+			// aws-sdk-go-v2/config version: unlike the design assumption
+			// that v2's env credential resolution reads ONLY the standard
+			// names, this version's EnvConfig already falls back to
+			// AWS_ACCESS_KEY/AWS_SECRET_KEY per-field, independently -
+			// i.e. it reproduces v1's exact (surprising) precedence
+			// behavior on its own, before credentialOptions() ever runs.
+			// A mismatched pair (id from the standard name, secret from
+			// the legacy one) therefore still silently resolves. Pinned
+			// here as a characterization test, not a desired behavior -
+			// if a future SDK bump removes this native fallback,
+			// credentialOptions()'s own explicit legacy-pair fallback
+			// does NOT cover this specific mixed-name-pair case (it only
+			// activates when NEITHER standard var is set), so this test
+			// would need revisiting alongside that change.
 			name: "MixedPair_IdStandard_SecretLegacy",
 			env: map[string]string{
 				"AWS_ACCESS_KEY_ID": "std-id",
@@ -193,28 +231,9 @@ func TestStorageClient_Open_CredentialResolution(t *testing.T) {
 			wantSecret: "leg-secret",
 		},
 		{
-			// Since K7, Open() itself calls Credentials.Get() and fails
-			// fast, so this case is asserted inline below (openErrTyp)
-			// rather than via the post-Open() Credentials.Get() call the
-			// other cases use.
-			name:       "NoCreds_ChainExhausted",
-			env:        map[string]string{},
-			wantErr:    true,
-			wantErrTyp: "NoCredentialProviders",
-			openErr:    true,
-		},
-		{
-			// Empty string is skipped by both the SDK env provider and
-			// envConfig, not treated as "set" - it must not mask the
-			// legacy fallback.
-			name: "EmptyStandardDoesNotMaskLegacy",
-			env: map[string]string{
-				"AWS_ACCESS_KEY_ID": "",
-				"AWS_ACCESS_KEY":    "leg-id",
-				"AWS_SECRET_KEY":    "leg-secret",
-			},
-			wantKeyID:  "leg-id",
-			wantSecret: "leg-secret",
+			name:    "NoCreds_ChainExhausted",
+			env:     map[string]string{},
+			wantErr: true,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -225,21 +244,13 @@ func TestStorageClient_Open_CredentialResolution(t *testing.T) {
 			}
 
 			c := NewStorageClient(&lfsb.Config{S3Bucket: "b", S3Endpoint: "http://127.0.0.1:1"})
-			err := c.Open()
+			err := c.Open(context.Background())
 
-			if tt.openErr {
+			if tt.wantErr {
 				// K7: with no credentials resolvable at all, Open() itself
-				// now fails - there is no c.svc to call Credentials.Get()
-				// on afterwards.
+				// fails - there is no c.svc to inspect afterwards.
 				if err == nil {
 					t.Fatal("expected Open() error, got nil")
-				}
-				var awsErr awserr.Error
-				if !errors.As(err, &awsErr) {
-					t.Fatalf("error is not an awserr.Error: %v (%T)", err, err)
-				}
-				if awsErr.Code() != tt.wantErrTyp {
-					t.Fatalf("Code()=%q, want %q", awsErr.Code(), tt.wantErrTyp)
 				}
 				return
 			}
@@ -248,26 +259,10 @@ func TestStorageClient_Open_CredentialResolution(t *testing.T) {
 				t.Fatalf("Open() error = %v", err)
 			}
 
-			v, err := c.svc.Config.Credentials.Get()
-			if tt.wantErr {
-				if err == nil {
-					t.Fatal("expected error, got nil")
-				}
-				var awsErr awserr.Error
-				if !errors.As(err, &awsErr) {
-					t.Fatalf("error is not an awserr.Error: %v (%T)", err, err)
-				}
-				if awsErr.Code() != tt.wantErrTyp {
-					t.Fatalf("Code()=%q, want %q", awsErr.Code(), tt.wantErrTyp)
-				}
-				return
-			}
-
+			v, err := c.svc.Options().Credentials.Retrieve(context.Background())
 			if err != nil {
-				t.Fatalf("Credentials.Get() error = %v", err)
+				t.Fatalf("Credentials.Retrieve() error = %v", err)
 			}
-			// Do NOT assert v.ProviderName: the session may wrap env creds
-			// as EnvConfigCredentials vs EnvProvider depending on path.
 			if v.AccessKeyID != tt.wantKeyID {
 				t.Fatalf("AccessKeyID=%q, want %q", v.AccessKeyID, tt.wantKeyID)
 			}
@@ -280,18 +275,33 @@ func TestStorageClient_Open_CredentialResolution(t *testing.T) {
 
 // TestStorageClient_Open_FailsFastWithoutCredentials pins the K7 fix.
 //
-// FIXED (K7): s3.StorageClient.Open() now calls Credentials.Get() itself
-// after building the session, so a server with NO credentials configured
-// fails immediately at Open() instead of booting green and only failing
-// minutes later on the first S3 request, from inside a compaction goroutine
-// (where it could be swallowed by sentry.Recover). Kept unguarded as a
-// permanent regression guard.
+// FIXED (K7): s3.StorageClient.Open() now resolves credentials itself after
+// building the config, so a server with NO credentials configured fails
+// immediately at Open() instead of booting green and only failing minutes
+// later on the first S3 request (where it could be swallowed by
+// sentry.Recover). Kept unguarded as a permanent regression guard.
 func TestStorageClient_Open_FailsFastWithoutCredentials(t *testing.T) {
 	neutralizeAWSEnv(t)
 	t.Setenv("AWS_REGION", "us-east-1")
 
 	c := NewStorageClient(&lfsb.Config{S3Bucket: "b", S3Endpoint: "http://127.0.0.1:1"})
-	if err := c.Open(); err == nil {
+	if err := c.Open(context.Background()); err == nil {
 		t.Fatal("expected Open() to return an error when no credentials are configured, got nil")
+	}
+}
+
+// TestStorageClient_Open_FailsFastWithoutRegion pins the region half of
+// C12/K7/S6: Open() fails immediately when no AWS region is resolvable,
+// rather than booting green and failing on the first S3 request.
+func TestStorageClient_Open_FailsFastWithoutRegion(t *testing.T) {
+	neutralizeAWSEnv(t)
+	t.Setenv("AWS_ACCESS_KEY_ID", "id")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
+
+	c := NewStorageClient(&lfsb.Config{S3Bucket: "b", S3Endpoint: "http://127.0.0.1:1"})
+	if err := c.Open(context.Background()); err == nil {
+		t.Fatal("expected Open() to return an error when no region is configured, got nil")
+	} else if lfsb.ErrorCode(err) != "EMISSINGREGION" {
+		t.Fatalf("ErrorCode(err)=%q, want EMISSINGREGION (err=%v)", lfsb.ErrorCode(err), err)
 	}
 }

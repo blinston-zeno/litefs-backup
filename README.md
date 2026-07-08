@@ -240,14 +240,17 @@ The AWS S3 endpoint to use. The default is AWS S3.
 
 This option is useful for using S3-compatible storage providers.
 
-### `AWS_REGION` (required)
+### `AWS_REGION` (required unless running on EC2 with a region-bearing IMDS, or using `AWS_ENDPOINT_URL_S3`)
 The AWS S3 region to use.
 
-### `AWS_ACCESS_KEY` (required)
-The AWS S3 access key to use.
+### `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (recommended)
+The AWS access key ID and secret access key to use. These are the standard AWS SDK env vars and
+take precedence over the legacy names below if both are set. Omit both on EC2 to use the
+instance role instead (recommended for production).
 
-### `AWS_SECRET_KEY` (required)
-The AWS S3 secret key to use.
+### `AWS_ACCESS_KEY` / `AWS_SECRET_KEY` (deprecated aliases)
+Legacy names for the above, kept for backward compatibility. Prefer `AWS_ACCESS_KEY_ID` /
+`AWS_SECRET_ACCESS_KEY`; using these logs a deprecation warning.
 
 ### `SENTRY_DSN` (optional)
 The [Sentry DSN](https://docs.sentry.io/concepts/key-terms/dsn-explainer/) to use. Sentry reporting will be

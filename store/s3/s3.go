@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -173,8 +174,11 @@ func (c *StorageClient) Metadata(ctx context.Context, path store.StoragePath) (m
 		Key:    aws.String(key),
 	})
 
+	// HeadObject responses carry no body, so a missing object never gets the
+	// NoSuchKey code GetObject would return - the SDK falls back to deriving
+	// the code from the HTTP status text, yielding "NotFound" for a 404.
 	var awsErr awserr.Error
-	if errors.As(err, &awsErr) && awsErr.Code() == s3.ErrCodeNoSuchKey {
+	if errors.As(err, &awsErr) && (awsErr.Code() == s3.ErrCodeNoSuchKey || awsErr.Code() == "NotFound") {
 		return md, os.ErrNotExist
 	} else if err != nil {
 		return md, err
@@ -244,15 +248,37 @@ func (c *StorageClient) DeleteFiles(ctx context.Context, paths []store.StoragePa
 		}
 
 		// Send the chunk for deletion.
-		if _, err := c.svc.DeleteObjectsWithContext(ctx, &s3.DeleteObjectsInput{
+		out, err := c.svc.DeleteObjectsWithContext(ctx, &s3.DeleteObjectsInput{
 			Bucket: aws.String(c.bucket),
 			Delete: &s3.Delete{Objects: objIDs, Quiet: aws.Bool(true)},
-		}); err != nil {
+		})
+		if err != nil {
+			return err
+		}
+		if err := deleteObjectsError(out); err != nil {
 			return err
 		}
 	}
 
 	return nil
+}
+
+// deleteObjectsError returns a non-nil error if a DeleteObjects response
+// reports any per-key failures. DeleteObjects can return a 200 OK at the
+// HTTP/request level while still failing to delete individual keys - in
+// Quiet mode (used by DeleteFiles) the response body contains only those
+// failures, so silently ignoring it would let retention/DropDB believe
+// objects were removed when they were not.
+func deleteObjectsError(out *s3.DeleteObjectsOutput) error {
+	if out == nil || len(out.Errors) == 0 {
+		return nil
+	}
+
+	msgs := make([]string, len(out.Errors))
+	for i, e := range out.Errors {
+		msgs[i] = fmt.Sprintf("%s: %s (%s)", aws.StringValue(e.Key), aws.StringValue(e.Message), aws.StringValue(e.Code))
+	}
+	return fmt.Errorf("s3 delete objects: %d key(s) failed to delete: %s", len(out.Errors), strings.Join(msgs, "; "))
 }
 
 // DeleteAll removes all objects from the cluster. Returns number deleted. Used for testing.
@@ -328,7 +354,14 @@ func newStoragePathIterator(ctx context.Context, client *StorageClient, cluster,
 		defer sentry.Recover()
 		defer close(itr.ch)
 		if err := itr.fetch(itr.ctx); err != nil {
-			itr.ch <- storagePathResponse{err: err}
+			// Guard against Close() having already canceled itr.ctx with no
+			// one left to receive on itr.ch - without this select, this send
+			// blocks forever and Close()'s g.Wait() deadlocks, leaking this
+			// goroutine.
+			select {
+			case itr.ch <- storagePathResponse{err: err}:
+			case <-itr.ctx.Done():
+			}
 		}
 		return nil
 	})

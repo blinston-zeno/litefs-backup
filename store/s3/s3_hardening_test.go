@@ -776,8 +776,6 @@ func TestStorageClient_OpenFile_NoSuchBucketIsNotNotExist(t *testing.T) {
 
 // B3b — [EXPECTED-FAIL — defect D1]
 func TestStorageClient_Metadata_ErrNotExists(t *testing.T) {
-	testingutil.SkipUntilFixed(t, "F-01: Metadata() never returns os.ErrNotExist on a HeadObject 404 (defect D1)")
-
 	client := newOpenStorageClient(t)
 	_, err := client.Metadata(context.Background(), store.NewStoragePath("cluster", "database", 1, 1000, 1000))
 	t.Logf("got error: %[1]T %[1]v", err)
@@ -1209,8 +1207,6 @@ func TestStorageClient_Iterator_FetchErrorDelivered(t *testing.T) {
 // B8 — the D2 deadlock, two deterministic repros. Both [EXPECTED-FAIL].
 func TestStorageClient_Iterator_CloseDeadlock(t *testing.T) {
 	t.Run("PreCancelledContext", func(t *testing.T) {
-		testingutil.SkipUntilFixed(t, "F-02: Iterator Close() deadlocks when fetch fails immediately on an already-cancelled ctx (defect D2)")
-
 		client := newOpenStorageClient(t)
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
@@ -1227,8 +1223,6 @@ func TestStorageClient_Iterator_CloseDeadlock(t *testing.T) {
 	})
 
 	t.Run("UnconsumedFetchError", func(t *testing.T) {
-		testingutil.SkipUntilFixed(t, "F-02: Iterator Close() deadlocks when a fetch error is never drained by a consumer (defect D2)")
-
 		client := newOpenStorageClientForBucket(t, noSuchBucket)
 		itr, err := client.Iterator(context.Background(), "c", "d", 0)
 		if err != nil {

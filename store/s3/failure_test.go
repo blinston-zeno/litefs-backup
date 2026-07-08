@@ -29,7 +29,6 @@ import (
 	"github.com/aws/aws-sdk-go/aws/session"
 	awss3 "github.com/aws/aws-sdk-go/service/s3"
 	lfsb "github.com/stephen/litefs-backup"
-	"github.com/stephen/litefs-backup/internal/testingutil"
 	"github.com/stephen/litefs-backup/store"
 	"github.com/stephen/litefs-backup/store/s3"
 	"github.com/superfly/ltx"
@@ -561,10 +560,6 @@ func TestS3MultipartFailures(t *testing.T) {
 
 func TestS3DeleteFiles(t *testing.T) {
 	t.Run("PartialErrorsIgnored", func(t *testing.T) {
-		testingutil.SkipUntilFixed(t, "S3-DELETE-PARTIAL: DeleteObjectsOutput.Errors is discarded (s3.go:228), "+
-			"so DeleteFiles returns nil even when S3 reports a per-key failure in Quiet mode; "+
-			"retention/DropDB then believe data was deleted when it wasn't.")
-
 		paths := []store.StoragePath{
 			store.NewStoragePath("cluster", "db", 1, 1, 1),
 			store.NewStoragePath("cluster", "db", 1, 2, 2),
@@ -639,10 +634,6 @@ func TestS3DeleteFiles(t *testing.T) {
 
 func TestStoragePathIterator_Faults(t *testing.T) {
 	t.Run("CloseWhileListInFlight", func(t *testing.T) {
-		testingutil.SkipUntilFixed(t, "S3-ITER-DEADLOCK: the fetch goroutine's unguarded terminal-error send "+
-			"itr.ch <- {err} (s3.go:312) blocks forever with no receiver once Close() cancels an in-flight "+
-			"ListObjectsV2 call, so Close() deadlocks and leaks the goroutine.")
-
 		proxy := newFaultProxy(t, nil)
 		release := make(chan struct{})
 		defer close(release)
@@ -889,10 +880,6 @@ func TestStoragePathIterator_Faults(t *testing.T) {
 func TestS3Metadata_Faults(t *testing.T) {
 	t.Run("NotFoundMapsToErrNotExist", func(t *testing.T) {
 		t.Run("Synthetic", func(t *testing.T) {
-			testingutil.SkipUntilFixed(t, "S3-HEAD-404: Metadata() only maps awserr code NoSuchKey to os.ErrNotExist "+
-				"(s3.go:158), but a HeadObject 404 carries code NotFound with an empty body (S3 HEAD semantics), so "+
-				"the mapping never fires and callers get a raw awserr.")
-
 			proxy := newFaultProxy(t, nil)
 			proxy.AddRule(faultRule{Op: opHeadObject, N: 0, Handle: respondStatus(404, "NotFound")})
 			client := newFaultS3Client(t, proxy)
@@ -905,8 +892,6 @@ func TestS3Metadata_Faults(t *testing.T) {
 		})
 
 		t.Run("MinIO", func(t *testing.T) {
-			testingutil.SkipUntilFixed(t, "S3-HEAD-404: same defect reproduced against a real S3 implementation (MinIO), not just the synthetic fake.")
-
 			client := newOpenStorageClient(t)
 			path := store.NewStoragePath("cluster", "db", 1, 1, 1)
 			_, err := client.Metadata(context.Background(), path)

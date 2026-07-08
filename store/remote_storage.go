@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -167,7 +168,15 @@ func NewCompactorFromPaths(ctx context.Context, client StorageClient, paths []St
 
 	for _, path := range paths {
 		f, err := client.OpenFile(ctx, path)
-		if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			// The plan was computed from a listing that is now stale: the
+			// file was removed (e.g. by retention, or superseded by a
+			// racing compaction) between planning and opening. This is a
+			// benign, retryable race -- surface a typed conflict rather
+			// than letting the raw fmt.Errorf-wrapped os.ErrNotExist fall
+			// through to an opaque EINTERNAL/500.
+			return nil, close, fmt.Errorf("open storage file (%s): %w", path, lfsb.ErrSnapshotSourceVanished)
+		} else if err != nil {
 			return nil, close, fmt.Errorf("open storage file (%s): %w", path, err)
 		}
 		rdrs = append(rdrs, f)

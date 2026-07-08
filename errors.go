@@ -101,6 +101,14 @@ var (
 
 	ErrTimestampNotAvailable = Errorf(ErrorTypeNotFound, "ENOTIMESTAMP", "timestamp not available")
 
+	// ErrSnapshotSourceVanished is returned when a file selected by a
+	// snapshot/compaction plan disappears (e.g. deleted by retention)
+	// before it can be opened. This is a benign race between planning and
+	// reading the plan's files; the caller should retry the operation
+	// against a freshly-computed plan, so it is typed as a conflict (like a
+	// position mismatch) rather than an opaque internal error.
+	ErrSnapshotSourceVanished = Errorf(ErrorTypeConflict, "ESNAPSHOTRACE", "snapshot source file no longer available; retry")
+
 	ErrPageSizeMismatch = Errorf(ErrorTypeUnprocessable, "EBADHEADER", "page size mismatch")
 
 	// ErrAuthTokenRequired is returned when shared-secret authentication is

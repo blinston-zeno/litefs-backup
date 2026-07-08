@@ -1443,8 +1443,6 @@ func TestStoreEngine_Snapshot_RemoteFallbackAfterLocalLoss(t *testing.T) {
 		t.Fatalf("anchor WriteRemoteSnapshotTo failed (remote data should exist and be reachable): %v", err)
 	}
 
-	testingutil.SkipUntilFixed(t, "SE-E2: WriteSnapshotTo only falls back to remote storage on error code ENOTXID; after local metadata loss (fresh server.db) it returns ENODB and never attempts the remote path, blocking rebuild-from-S3")
-
 	var buf bytes.Buffer
 	if err := sB.WriteSnapshotTo(ctx, "bkt", "db", 2, &buf); err != nil {
 		t.Fatalf("desired: WriteSnapshotTo streams from remote after local metadata loss, got: %v", err)
@@ -1548,11 +1546,18 @@ func TestStoreEngine_WriteRemoteSnapshotTo_Direct(t *testing.T) {
 		if err := s.WriteRemoteSnapshotTo(context.Background(), "bkt", "nope", 1, io.Discard); err != lfsb.ErrTxNotAvailable {
 			t.Fatalf("WriteRemoteSnapshotTo err = %v, want ErrTxNotAvailable", err)
 		}
-		if err := s.WriteSnapshotTo(context.Background(), "bkt", "nope", 1, io.Discard); err != lfsb.ErrDatabaseNotFound {
-			t.Fatalf("WriteSnapshotTo err = %v, want ErrDatabaseNotFound", err)
+		// WriteSnapshotTo now falls back to remote storage on ENODB (as well
+		// as ENOTXID; see SE-E2) so that a database whose local metadata was
+		// lost can still be rebuilt from S3. For a database that never
+		// existed anywhere (neither locally nor remotely, as here), that
+		// fallback bottoms out in the same ErrTxNotAvailable that
+		// WriteRemoteSnapshotTo returns directly above, rather than the
+		// local-only ErrDatabaseNotFound -- the two paths now agree.
+		if err := s.WriteSnapshotTo(context.Background(), "bkt", "nope", 1, io.Discard); err != lfsb.ErrTxNotAvailable {
+			t.Fatalf("WriteSnapshotTo err = %v, want ErrTxNotAvailable", err)
 		}
-		if err := s.WriteDatabaseTo(context.Background(), "bkt", "nope", 1, io.Discard); err != lfsb.ErrDatabaseNotFound {
-			t.Fatalf("WriteDatabaseTo err = %v, want ErrDatabaseNotFound", err)
+		if err := s.WriteDatabaseTo(context.Background(), "bkt", "nope", 1, io.Discard); err != lfsb.ErrTxNotAvailable {
+			t.Fatalf("WriteDatabaseTo err = %v, want ErrTxNotAvailable", err)
 		}
 	})
 }

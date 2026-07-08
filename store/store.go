@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -546,7 +547,15 @@ func (s *Store) FindStoragePathByTimestamp(ctx context.Context, cluster, databas
 	for level := CompactionLevelRestoreTarget; s.Levels.IsValidLevel(level); level = s.Levels.NextLevel(level) {
 		paths, err := FindStoragePaths(ctx, s.RemoteClient, cluster, database, level, func(p StoragePath) (bool, error) {
 			md, err := s.RemoteClient.Metadata(ctx, p)
-			if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				// Path was concurrently removed (e.g. by retention) between
+				// the iterator listing it and us fetching its metadata.
+				// Retention always prunes the oldest files first, so a path
+				// that vanishes mid-scan is virtually certain to be at or
+				// before the target timestamp -- treat it as a match and
+				// keep scanning rather than aborting the whole lookup.
+				return true, nil
+			} else if err != nil {
 				return false, err
 			}
 			if !md.Timestamp.After(timestamp) {

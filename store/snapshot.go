@@ -12,7 +12,12 @@ import (
 
 // WriteSnapshotTo writes the snapshot at a given TXID to w.
 func (s *Store) WriteSnapshotTo(ctx context.Context, cluster, database string, txID ltx.TXID, w io.Writer) error {
-	if err := s.WriteLocalSnapshotTo(ctx, cluster, database, txID, w); lfsb.ErrorCode(err) == "ENOTXID" {
+	err := s.WriteLocalSnapshotTo(ctx, cluster, database, txID, w)
+	// Fall back to remote storage if the local snapshot is unavailable: either
+	// the local copy was pruned/never landed (ENOTXID), or the local metadata
+	// itself is gone after a host rebuild (ENODB) -- in both cases the data
+	// may still be reconstructable from remote storage.
+	if code := lfsb.ErrorCode(err); code == "ENOTXID" || code == "ENODB" {
 		return s.WriteRemoteSnapshotTo(ctx, cluster, database, txID, w)
 	} else if err != nil {
 		return err

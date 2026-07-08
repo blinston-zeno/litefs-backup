@@ -1295,8 +1295,6 @@ func TestDefect_RetentionDeletesFilesUnderActiveSnapshotPlan(t *testing.T) {
 		return
 	}
 
-	testingutil.SkipUntilFixed(t, "D7: plan-then-open race (CalcSnapshotPlan -> OpenFile) surfaces a raw os.ErrNotExist wrapped in fmt.Errorf, which maps to HTTP 500 EINTERNAL instead of a typed retryable error (snapshot.go, remote_storage.go, httputil.go)")
-
 	if code := lfsb.ErrorCode(err); code == "EINTERNAL" {
 		t.Fatalf("[D7] WriteRemoteSnapshotTo returned an untyped error mapping to EINTERNAL: %v", err)
 	}

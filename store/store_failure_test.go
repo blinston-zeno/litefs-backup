@@ -481,11 +481,6 @@ func TestStoreS3Faults(t *testing.T) {
 	})
 
 	t.Run("RestoreCheckTimestampRetentionRace", func(t *testing.T) {
-		testingutil.SkipUntilFixed(t, "S3-TSLOOKUP-RACE: FindStoragePathByTimestamp (store.go:424-427) "+
-			"aborts the whole lookup when Metadata() errors for a path concurrently removed by retention, "+
-			"instead of tolerating os.ErrNotExist and continuing; fixing S3-HEAD-404 alone does not fix this "+
-			"— the lookup loop itself must tolerate ErrNotExist.")
-
 		ctx := context.Background()
 		s, fc := newFaultStore(t, t.TempDir())
 		seedThreeLevels(t, s)

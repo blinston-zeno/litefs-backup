@@ -48,11 +48,18 @@ func testLevels() []*store.CompactionLevel {
 	}
 }
 
-func newTestServer(tb testing.TB) *testServer {
+// newTestServer starts a test server. Optional configOpts mutate the
+// *lfsb.Config before store/server Open() (e.g. to set MaxBodyBytes for the
+// request-body-cap tests); most callers pass none and get the zero-value
+// defaults (unlimited body size, auth disabled).
+func newTestServer(tb testing.TB, configOpts ...func(*lfsb.Config)) *testServer {
 	tb.Helper()
 
 	remoteDir := tb.TempDir()
 	config := &lfsb.Config{Path: tb.TempDir(), Address: "127.0.0.1:0"}
+	for _, opt := range configOpts {
+		opt(config)
+	}
 	st := store.NewStore(config)
 	st.CompactionEnabled = false // deterministic; compaction driven via compactToLevel()
 	st.RemoteClient = testingutil.NewFileStorageClient(remoteDir)

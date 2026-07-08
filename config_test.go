@@ -15,7 +15,8 @@ import (
 func clearLfsbEnv(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{"LFSB_DATA_PATH", "LFSB_BIND", "BUCKET_NAME",
-		"AWS_ENDPOINT_URL_S3", "SENTRY_DSN", "AWS_REGION", "LFSB_AUTH_TOKEN"} {
+		"AWS_ENDPOINT_URL_S3", "SENTRY_DSN", "AWS_REGION", "LFSB_AUTH_TOKEN",
+		"LFSB_MAX_BODY_BYTES"} {
 		t.Setenv(k, "")
 	}
 }
@@ -324,6 +325,64 @@ func TestConfigFromEnv_AuthTokens(t *testing.T) {
 			}
 			if !reflect.DeepEqual(got.AuthTokens, tt.wantTokens) {
 				t.Fatalf("AuthTokens=%#v, want %#v", got.AuthTokens, tt.wantTokens)
+			}
+		})
+	}
+}
+
+// TestConfigFromEnv_MaxBodyBytes exercises LFSB_MAX_BODY_BYTES parsing:
+// unset/blank -> 0 (unlimited, the historical default so large database
+// uploads/restores keep working); a valid non-negative integer is stored
+// verbatim; a non-numeric or negative value fails fast at config time with
+// EINVALIDCONFIG rather than surfacing later as a confusing runtime error.
+func TestConfigFromEnv_MaxBodyBytes(t *testing.T) {
+	baseEnv := map[string]string{
+		"LFSB_DATA_PATH": "/tmp/lfsb",
+		"BUCKET_NAME":    "b",
+		"AWS_REGION":     "us-east-1",
+	}
+
+	for _, tt := range []struct {
+		name        string
+		val         string // LFSB_MAX_BODY_BYTES value; "" means leave unset
+		want        int64
+		wantErrCode string
+	}{
+		{name: "Unset_DefaultsToZero", val: "", want: 0},
+		{name: "Zero_ExplicitlyUnlimited", val: "0", want: 0},
+		{name: "PositiveValue", val: "10737418240", want: 10737418240},
+		{name: "NonNumeric", val: "not-a-number", wantErrCode: "EINVALIDCONFIG"},
+		{name: "Negative", val: "-1", wantErrCode: "EINVALIDCONFIG"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			clearLfsbEnv(t)
+			for k, v := range baseEnv {
+				t.Setenv(k, v)
+			}
+			if tt.val != "" {
+				t.Setenv("LFSB_MAX_BODY_BYTES", tt.val)
+			}
+
+			got, err := lfsb.ConfigFromEnv()
+
+			if tt.wantErrCode != "" {
+				if err == nil {
+					t.Fatal("expected an error, got nil")
+				}
+				if code := lfsb.ErrorCode(err); code != tt.wantErrCode {
+					t.Fatalf("ErrorCode=%q, want %q", code, tt.wantErrCode)
+				}
+				if got != nil {
+					t.Fatalf("got=%#v, want nil config on error", got)
+				}
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got.MaxBodyBytes != tt.want {
+				t.Fatalf("MaxBodyBytes=%d, want %d", got.MaxBodyBytes, tt.want)
 			}
 		})
 	}

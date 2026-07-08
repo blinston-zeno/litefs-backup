@@ -11,6 +11,19 @@ import (
 	"github.com/superfly/ltx"
 )
 
+// capBody wraps r.Body with http.MaxBytesReader when a request-body cap
+// (LFSB_MAX_BODY_BYTES / config.MaxBodyBytes) is configured, so POST /db/tx
+// and POST /db/upload can't be used to fill the server's temp directory by
+// streaming an unbounded body. A cap of 0 (the default) returns r.Body
+// unwrapped, preserving the historical unlimited behavior needed for
+// legitimately large database snapshots/uploads.
+func (s *Server) capBody(w http.ResponseWriter, r *http.Request) io.Reader {
+	if s.config.MaxBodyBytes <= 0 {
+		return r.Body
+	}
+	return http.MaxBytesReader(w, r.Body, s.config.MaxBodyBytes)
+}
+
 func (s *Server) handlePostDBTx(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
 	cluster := httputil.ClusterNameFromContext(ctx)
 
@@ -19,8 +32,8 @@ func (s *Server) handlePostDBTx(ctx context.Context, w http.ResponseWriter, r *h
 		return err
 	}
 
-	if _, err := s.store.WriteTx(ctx, cluster, name, r.Body, nil); err != nil {
-		return err
+	if _, err := s.store.WriteTx(ctx, cluster, name, s.capBody(w, r), nil); err != nil {
+		return httputil.MapBodyTooLarge(err)
 	}
 
 	// Return the high-water mark of the position the database has been replicated up to.
@@ -227,9 +240,9 @@ func (s *Server) handlePostUpload(ctx context.Context, w http.ResponseWriter, r 
 		return err
 	}
 
-	pos, err := s.store.StoreDatabase(ctx, cluster, name, r.Body)
+	pos, err := s.store.StoreDatabase(ctx, cluster, name, s.capBody(w, r))
 	if err != nil {
-		return err
+		return httputil.MapBodyTooLarge(err)
 	}
 
 	return httputil.RenderResponse(w, postUploadResponse{TXID: pos.TXID})

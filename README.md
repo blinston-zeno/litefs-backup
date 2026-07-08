@@ -265,6 +265,13 @@ space or comma. Generate one with `openssl rand -hex 32`.
 Client-side, the corresponding settings are the `lfsb` CLI's `--token`/`-t` flag or `LFSB_TOKEN`
 env var, and LiteFS's own `LITEFS_CLOUD_TOKEN` / `backup.auth-token`.
 
+### `LFSB_MAX_BODY_BYTES` (optional)
+Caps the size of request bodies accepted by `POST /db/tx` and `POST /db/upload`, rejecting
+anything over the limit with a `400 EBODYTOOLARGE` instead of spooling an unbounded body to the
+server's temp directory. The default, `0` (or unset), is unlimited -- preserving the ability to
+restore/upload arbitrarily large databases. Set this to a byte count (e.g. `10737418240` for 10
+GiB) if you want a hard ceiling on top of network/infra-level protections.
+
 ## E2E
 
 Two staged, real-binary end-to-end proofs live alongside the unit/integration

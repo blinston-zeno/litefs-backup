@@ -88,9 +88,19 @@ func Error(w http.ResponseWriter, r *http.Request, err error) {
 			}
 		} else {
 			status = http.StatusInternalServerError
+
+			// err is not a typed *lfsb.Error, so its message hasn't been
+			// vetted as safe to expose - it may embed raw S3/sqlite/temp-path
+			// details. Log the full error server-side and return a generic
+			// message to the client instead of err.Error() verbatim.
+			slog.Error("internal error",
+				slog.String("method", r.Method),
+				slog.String("path", r.URL.Path),
+				slog.Any("error", err))
+
 			resp = ErrorResponse{
 				Code:  "EINTERNAL",
-				Error: err.Error(),
+				Error: "internal error",
 			}
 		}
 	}
@@ -120,4 +130,22 @@ func ErrorTypeToHTTPCode(typ lfsb.ErrorType) int {
 		return code
 	}
 	return http.StatusInternalServerError
+}
+
+// MapBodyTooLarge translates an *http.MaxBytesError - returned once a reader
+// wrapped with http.MaxBytesReader (LFSB_MAX_BODY_BYTES) hits its cap - into a
+// validation-typed *lfsb.Error, so an oversized request body is rejected with
+// a clean 4xx instead of falling through Error() as a generic (and
+// misleading) 500 internal error. err may have the *http.MaxBytesError
+// wrapped by intermediate %w-wrapping (e.g. store.WriteTx's "spool ltx: %w");
+// errors.As unwraps as needed. Any other error is returned unchanged.
+func MapBodyTooLarge(err error) error {
+	if err == nil {
+		return nil
+	}
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		return lfsb.Errorf(lfsb.ErrorTypeValidation, "EBODYTOOLARGE", "request body exceeds maximum allowed size of %d bytes", maxErr.Limit)
+	}
+	return err
 }

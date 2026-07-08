@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"time"
 
 	"github.com/getsentry/sentry-go"
 	"github.com/go-chi/chi/v5"
@@ -75,6 +76,26 @@ func (s *Server) Open() error {
 	s.server = &http.Server{
 		Handler: r,
 		Addr:    s.config.Address,
+
+		// ReadHeaderTimeout bounds how long a client may take to send the
+		// request line + headers. This is the standard Slowloris defense: a
+		// client that trickles headers a byte at a time would otherwise pin
+		// a connection (and its goroutine) open indefinitely. IdleTimeout
+		// bounds how long a keep-alive connection may sit idle between
+		// requests, so a client that opens many connections and never sends
+		// another request can't accumulate them forever.
+		//
+		// Deliberately NOT setting ReadTimeout or WriteTimeout: both bound
+		// the entire request/response lifecycle, including body streaming,
+		// and this server both accepts large database uploads (POST /db/tx,
+		// POST /db/upload) and serves large snapshot downloads (GET
+		// /db/snapshot) that can legitimately take longer than any fixed
+		// timeout to transfer - a multi-GB restore shouldn't be truncated
+		// mid-stream just because it's slow. ReadHeaderTimeout alone is
+		// sufficient to close off the Slowloris attack surface without
+		// bounding legitimate large transfers.
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	ln, err := net.Listen("tcp", s.config.Address)

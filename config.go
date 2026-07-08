@@ -2,6 +2,7 @@ package lfsb
 
 import (
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -30,6 +31,14 @@ type Config struct {
 	// naming a cluster is accepted (the historical, private-network-only
 	// behavior).
 	AuthTokens []string
+
+	// MaxBodyBytes, when > 0, caps the size of request bodies accepted by
+	// POST /db/tx and POST /db/upload (enforced via http.MaxBytesReader), so
+	// a client can't fill the server's temp directory by streaming an
+	// unbounded body. 0 (the default) preserves the historical unlimited
+	// behavior, since legitimate database snapshot uploads can be
+	// arbitrarily large.
+	MaxBodyBytes int64
 }
 
 func ConfigFromEnv() (*Config, error) {
@@ -81,6 +90,17 @@ func ConfigFromEnv() (*Config, error) {
 			}
 			c.AuthTokens = append(c.AuthTokens, tok)
 		}
+	}
+
+	if env := os.Getenv("LFSB_MAX_BODY_BYTES"); env != "" {
+		n, err := strconv.ParseInt(env, 10, 64)
+		if err != nil {
+			return nil, Errorf(ErrorTypeValidation, "EINVALIDCONFIG", "LFSB_MAX_BODY_BYTES must be an integer: %s", err)
+		}
+		if n < 0 {
+			return nil, Errorf(ErrorTypeValidation, "EINVALIDCONFIG", "LFSB_MAX_BODY_BYTES must not be negative")
+		}
+		c.MaxBodyBytes = n
 	}
 
 	return c, nil

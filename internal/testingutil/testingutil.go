@@ -85,10 +85,17 @@ func (b *StatefulBlob) ExtendWithTimestamp(tb testing.TB, n int64, ts time.Time)
 	for pgno := prevCommit + 1; pgno <= commit; pgno++ {
 		pageData := make([]byte, b.pageSize)
 
-		if pgno != ltx.LockPgno(b.pageSize) {
-			_, _ = b.rand.Read(pageData)
-			postApplyChecksum = ltx.ChecksumFlag | (postApplyChecksum ^ ltx.ChecksumPage(pgno, pageData))
+		// The lock page is never transmitted in an LTX file (ltx.Encoder
+		// rejects it outright: "cannot encode lock page"), so it must be
+		// skipped entirely here -- not just excluded from the checksum --
+		// whenever an Extend crosses the lock-page boundary.
+		if pgno == ltx.LockPgno(b.pageSize) {
+			b.data = append(b.data, pageData...)
+			continue
 		}
+
+		_, _ = b.rand.Read(pageData)
+		postApplyChecksum = ltx.ChecksumFlag | (postApplyChecksum ^ ltx.ChecksumPage(pgno, pageData))
 
 		b.data = append(b.data, pageData...)
 

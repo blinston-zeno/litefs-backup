@@ -1,0 +1,157 @@
+name: CI
+
+on:
+  push:
+    branches: [main, hardening]
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  # S3-compatible endpoint for the local MinIO service container. Both AWS
+  # credential env spellings are set: the ones litefs-backup's own docs use
+  # (AWS_ACCESS_KEY/AWS_SECRET_KEY) and the ones the AWS SDK default chain
+  # actually reads (AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY) — see
+  # config-env findings; CI stays agnostic to when that doc bug is fixed.
+  AWS_REGION: us-east-1
+  AWS_ENDPOINT_URL_S3: http://localhost:9000
+  AWS_ACCESS_KEY: minioadmin
+  AWS_SECRET_KEY: minioadmin
+  AWS_ACCESS_KEY_ID: minioadmin
+  AWS_SECRET_ACCESS_KEY: minioadmin
+  BUCKET_NAME: lfsb-integration-test
+
+jobs:
+  test:
+    name: Build, vet & test (linux/arm64, bookworm/glibc/CGO)
+    # Hosted arm64 runner: keeps CGO (mattn/go-sqlite3) build+test on the same
+    # arch/libc as the production target (Debian Bookworm arm64 EC2), instead
+    # of only proving it on amd64.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+
+    services:
+      # bitnami/minio (not the official minio/minio image) because it starts
+      # the server from env vars alone — no CMD override available via the
+      # GitHub Actions `services:` schema — and supports MINIO_DEFAULT_BUCKETS
+      # to pre-create the integration-test bucket at boot.
+      minio:
+        image: bitnami/minio:latest
+        ports:
+          - 9000:9000
+        env:
+          MINIO_ROOT_USER: minioadmin
+          MINIO_ROOT_PASSWORD: minioadmin
+          MINIO_DEFAULT_BUCKETS: lfsb-integration-test
+
+    env:
+      CGO_ENABLED: "1"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Toolchain sanity (arch/libc/CGO)
+        run: |
+          uname -m
+          gcc --version | head -1
+          ldd --version | head -1
+          go env GOARCH CGO_ENABLED
+
+      - name: Wait for MinIO
+        run: |
+          for i in $(seq 1 30); do
+            curl -sf http://localhost:9000/minio/health/live && exit 0
+            echo "waiting for minio... ($i/30)"; sleep 2
+          done
+          echo "MinIO did not become healthy in time" >&2
+          exit 1
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: Build binaries
+        run: |
+          mkdir -p bin
+          go build -o bin/ ./cmd/lfsb-server
+          go build -o bin/ ./cmd/lfsb
+
+      - name: Unit tests
+        # PR lane runs with -short (skips the 1.5GB large-db store cases,
+        # store/large_db_test.go); push/dispatch lanes run the full suite.
+        env:
+          SHORT_FLAG: ${{ github.event_name == 'pull_request' && '-short' || '' }}
+        run: |
+          mkdir -p coverage/unit
+          # shellcheck disable=SC2086 # SHORT_FLAG is either empty or the single "-short" token.
+          go test $SHORT_FLAG -count=1 -timeout 30m \
+            -cover -covermode=atomic -coverpkg=./... ./... \
+            -args -test.gocoverdir="$PWD/coverage/unit"
+
+      - name: S3 integration tests (MinIO)
+        # -integration is a per-package flag registered in store/s3/s3_test.go;
+        # it must go after -args so it only reaches the store/s3 test binary.
+        run: |
+          mkdir -p coverage/integration
+          go test -count=1 -timeout 15m -v \
+            -cover -covermode=atomic -coverpkg=./... ./store/s3 \
+            -args -integration -test.gocoverdir="$PWD/coverage/integration"
+
+      - name: Coverage report
+        if: always()
+        run: |
+          dirs=""
+          for d in coverage/unit coverage/integration; do
+            [ -d "$d" ] && dirs="${dirs:+$dirs,}$d"
+          done
+          if [ -n "$dirs" ]; then
+            go tool covdata textfmt -i="$dirs" -o coverage/coverage.txt
+            go tool covdata percent -i="$dirs" | tee coverage/percent.txt
+            {
+              echo '## Coverage'
+              echo '```'
+              cat coverage/percent.txt
+              go tool cover -func=coverage/coverage.txt | tail -1
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage
+          path: |
+            coverage/coverage.txt
+            coverage/percent.txt
+          if-no-files-found: warn
+
+      - name: Known-defect reproduction sweep (non-blocking)
+        # Tests gated by internal/testingutil.SkipUntilFixed (and the local
+        # equivalent in store/internal_engine_test.go) are skipped unless
+        # LFSB_RUN_FINDINGS=1. Running them here, non-blocking, tracks which
+        # findings still reproduce without failing CI on known issues.
+        continue-on-error: true
+        env:
+          LFSB_RUN_FINDINGS: "1"
+        run: |
+          go test -short -count=1 -timeout 30m -v ./... 2>&1 | tee findings.log
+          echo '## Known-defect sweep (LFSB_RUN_FINDINGS=1, non-blocking)' >> "$GITHUB_STEP_SUMMARY"
+          (grep -E '^(--- FAIL|--- PASS: .*known defect|FAIL|ok)' findings.log || true) >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: findings-log
+          path: findings.log
+          if-no-files-found: ignore

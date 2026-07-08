@@ -37,6 +37,19 @@ authored and graciously donated by [@benbjohnson](http://github.com/benbjohnson)
 Lfsb is intended to be a mostly drop-in replacement for LiteFS Cloud. For system requirements, lfsb needs a single-node machine
 with a persistent disk and s3-compatible object storage.
 
+> **Deploying to your own servers (not fly.io)?** See the production runbooks:
+> - [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — run the singleton `lfsb-server` on an EC2
+>   Debian Bookworm arm64 host: systemd unit, durable EBS data volume, per-service LiteFS
+>   `.env` wiring, a least-privilege S3 IAM policy, and network isolation.
+> - [`docs/RUNBOOK-PITR.md`](docs/RUNBOOK-PITR.md) — step-by-step point-in-time restore
+>   (`lfsb info` → `restore --check` → `restore`), the 5-minute timestamp granularity, and the
+>   verification + delete gotchas.
+>
+> Two operational changes to note: `lfsb-server` boots from environment variables alone with the
+> default compaction config (no `litefs.yml` needed on the backup host), failing fast if a
+> required var (`LFSB_DATA_PATH`, `BUCKET_NAME`, `AWS_REGION`) or credentials are missing; and the
+> `lfsb` CLI now **requires an explicit `--endpoint`/`LFSB_ENDPOINT`** (there is no default host).
+
 ## Deployment on fly.io
 Prerequisite: set up a [fly.io](https://fly.io) account and install [flyctl](https://fly.io/docs/flyctl/install/).
 
@@ -101,7 +114,9 @@ Install the [release](https://github.com/stephen/litefs-backup/releases) for you
 curl "https://github.com/stephen/litefs-backup/releases/latest/download/litefs-backup_$(uname -s)_$(uname -m).tar.gz" 2>/dev/null | tar -xz run 2>/dev/null
 ```
 
-You can optionally set `LFSB_CLUSTER` and `LFSB_ENDPOINT` to your expected cluster and endpoint url, e.g.
+The CLI **requires** a cluster and an endpoint on every call (an unset endpoint no longer falls
+back to any default host). Pass `--cluster`/`--endpoint` per invocation, or set `LFSB_CLUSTER`
+and `LFSB_ENDPOINT`, e.g.
 
 ```sh
 export LFSB_CLUSTER="prod" # or --cluster

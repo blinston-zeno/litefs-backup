@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -98,6 +99,11 @@ type Store struct {
 	db            *sql.DB
 	compactionMus [lfsb.CompactionLevelSnapshot + 1]sync.Mutex
 
+	// lockFile holds an exclusive, advisory flock on lockFilePath (acquired
+	// in Open, released in Close) that enforces the single-writer-per-data-path
+	// invariant lfsb requires (see F-04/D8).
+	lockFile *os.File
+
 	// path is the directory where we store our data.
 	path string
 
@@ -144,6 +150,16 @@ func (s *Store) Open(ctx context.Context) error {
 	// metadata DB now lives INSIDE this directory, not its parent), so it
 	// lands on the durable mount the operator pointed LFSB_DATA_PATH at.
 	if err := os.MkdirAll(s.path, 0o755); err != nil {
+		return err
+	}
+
+	// Acquire an exclusive, non-blocking lock on this data path before
+	// touching anything else in it. lfsb must run as a singleton per data
+	// path/bucket (see README); without this, a second instance pointed at
+	// the same path would previously sail through the os.RemoveAll(TempDir())
+	// below and destroy the first instance's in-flight temp files, and could
+	// otherwise interleave writes against the same remote lineage (F-04/D8).
+	if err := s.acquireSingletonLock(); err != nil {
 		return err
 	}
 
@@ -208,6 +224,52 @@ func (s *Store) Open(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// singletonLockFilename is the advisory lock file created inside a Store's
+// data path to enforce that at most one Store (and therefore at most one
+// lfsb-server process) can have that path open at a time.
+const singletonLockFilename = ".lfsb.lock"
+
+// acquireSingletonLock takes an exclusive, non-blocking flock on
+// <path>/.lfsb.lock, failing fast with a clear error if another Store (in
+// this process or another) already holds it. The lock is released by Close.
+func (s *Store) acquireSingletonLock() error {
+	f, err := os.OpenFile(filepath.Join(s.path, singletonLockFilename), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return fmt.Errorf("open singleton lock file: %w", err)
+	}
+
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return lfsb.Errorf(lfsb.ErrorTypeConflict, "ESINGLETON",
+			"data path %q is already locked by another lfsb-server instance; lfsb must run as a singleton per data path/bucket: %s", s.path, err)
+	}
+
+	s.lockFile = f
+	return nil
+}
+
+// Close releases resources acquired by Open, including the metadata sqlite
+// database handle and the exclusive singleton lock on Path() (see Open /
+// acquireSingletonLock). Safe to call even if Open was never called, or
+// failed before acquiring them.
+func (s *Store) Close() error {
+	var err error
+	if s.db != nil {
+		err = s.db.Close()
+		s.db = nil
+	}
+
+	if s.lockFile != nil {
+		_ = syscall.Flock(int(s.lockFile.Fd()), syscall.LOCK_UN)
+		if cerr := s.lockFile.Close(); err == nil {
+			err = cerr
+		}
+		s.lockFile = nil
+	}
+
+	return err
 }
 
 // migrateLegacyServerDB moves a pre-F-11 metadata DB (and its WAL/SHM

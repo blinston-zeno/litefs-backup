@@ -18,7 +18,6 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
-	"github.com/stephen/litefs-backup/cmd/lfsb/cmd/client"
 	"github.com/stephen/litefs-backup/internal/testingutil"
 	"github.com/superfly/ltx"
 )
@@ -322,22 +321,11 @@ func TestRootFlags(t *testing.T) {
 		}
 	})
 
-	t.Run("default_endpoint_is_litefs_fly_io", func(t *testing.T) {
-		_, err := runCLI(t, "list", "-c", "x")
-		if err == nil {
-			t.Fatal("expected a dial error, got nil")
-		}
-		if !strings.Contains(err.Error(), "litefs.fly.io") {
-			t.Errorf("err = %v, want it to mention litefs.fly.io", err)
-		}
-		if u := Client().URL; u != client.DefaultURL {
-			t.Errorf("Client().URL = %q, want %q (documents B4)", u, client.DefaultURL)
-		}
-	})
-
 	t.Run("missing_endpoint_should_be_an_error", func(t *testing.T) {
-		testingutil.SkipUntilFixed(t, "B4: client.DefaultURL silently sends requests (incl. cluster header & DB content) to a decommissioned third-party host when --endpoint/LFSB_ENDPOINT is unset")
-
+		// Fixed B4: an unset --endpoint/LFSB_ENDPOINT used to silently fall
+		// back to client.DefaultURL (a decommissioned third-party host),
+		// shipping cluster auth headers (and, on export, database bytes) to
+		// it. The CLI must now refuse to run rather than dial it.
 		_, err := runCLI(t, "list", "-c", "x")
 		if err == nil || !strings.Contains(err.Error(), "endpoint") {
 			t.Fatalf("err = %v, want an endpoint-required error", err)
@@ -694,8 +682,6 @@ func TestExport(t *testing.T) {
 	})
 
 	t.Run("midstream_failure_detected", func(t *testing.T) {
-		testingutil.SkipUntilFixed(t, "B3: export.go does no integrity check on the streamed body; a mid-stream server failure yields a truncated/corrupt export with exit 0")
-
 		h := func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/octet-stream")
 			w.WriteHeader(http.StatusOK)
@@ -711,6 +697,9 @@ func TestExport(t *testing.T) {
 		_, err := runCLI(t, argsFn("export", "mydb", "-o", path)...)
 		if err == nil {
 			t.Fatal("expected the CLI to detect mid-stream corruption, got nil error")
+		}
+		if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+			t.Errorf("expected no corrupt output file to be left behind at %s, stat err = %v", path, statErr)
 		}
 	})
 

@@ -17,6 +17,13 @@ var rootCmd = &cobra.Command{
 		if cluster, _ := cmd.Flags().GetString("cluster"); cluster == "" {
 			return fmt.Errorf("cluster must be specified")
 		}
+		// B4: an unset --endpoint/LFSB_ENDPOINT previously fell back
+		// silently to client.DefaultURL, a decommissioned third-party
+		// host, shipping cluster auth headers (and, on export, database
+		// bytes) to it. Require an explicit endpoint instead.
+		if endpoint, _ := cmd.Flags().GetString("endpoint"); endpoint == "" {
+			return fmt.Errorf("endpoint must be specified (--endpoint or LFSB_ENDPOINT)")
+		}
 		return nil
 	},
 }

@@ -99,5 +99,13 @@ func (s *Server) Close() error {
 		}
 	}
 
-	return s.group.Wait()
+	err := s.group.Wait()
+
+	if s.store != nil {
+		if cerr := s.store.Close(); err == nil {
+			err = cerr
+		}
+	}
+
+	return err
 }

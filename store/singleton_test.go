@@ -521,8 +521,6 @@ func TestCompactionLevels_ValidateRetentionVsNextInterval(t *testing.T) {
 }
 
 func TestDefect_SecondOpenOnSameDataPath_NoGuardAndTempDirClobbered(t *testing.T) {
-	testingutil.SkipUntilFixed(t, "D8: Store.Open unconditionally os.RemoveAll(TempDir()) with no flock/pidfile guard, so a second opener on the same data path silently destroys the first server's in-flight temp files")
-
 	dir := t.TempDir()
 	cfg := &lfsb.Config{Path: dir}
 

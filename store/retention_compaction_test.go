@@ -174,22 +174,22 @@ func waitFor(tb testing.TB, timeout time.Duration, msg string, fn func() bool) {
 	}
 }
 
-// hookClient delegates to an inner StorageClient but lets a test override
+// retentionHookClient delegates to an inner StorageClient but lets a test override
 // individual methods.
-type hookClient struct {
+type retentionHookClient struct {
 	store.StorageClient
 	writeFile   func(ctx context.Context, p store.StoragePath, r io.Reader) error
 	deleteFiles func(ctx context.Context, paths []store.StoragePath) error
 }
 
-func (h *hookClient) WriteFile(ctx context.Context, p store.StoragePath, r io.Reader) error {
+func (h *retentionHookClient) WriteFile(ctx context.Context, p store.StoragePath, r io.Reader) error {
 	if h.writeFile != nil {
 		return h.writeFile(ctx, p, r)
 	}
 	return h.StorageClient.WriteFile(ctx, p, r)
 }
 
-func (h *hookClient) DeleteFiles(ctx context.Context, paths []store.StoragePath) error {
+func (h *retentionHookClient) DeleteFiles(ctx context.Context, paths []store.StoragePath) error {
 	if h.deleteFiles != nil {
 		return h.deleteFiles(ctx, paths)
 	}
@@ -391,7 +391,7 @@ func TestStore_EnforceRemoteRetention(t *testing.T) {
 
 		var calls int
 		inner := s.RemoteClient
-		s.RemoteClient = &hookClient{StorageClient: inner, deleteFiles: func(ctx context.Context, paths []store.StoragePath) error {
+		s.RemoteClient = &retentionHookClient{StorageClient: inner, deleteFiles: func(ctx context.Context, paths []store.StoragePath) error {
 			calls++
 			return inner.DeleteFiles(ctx, paths)
 		}}
@@ -410,7 +410,7 @@ func TestStore_EnforceRemoteRetention(t *testing.T) {
 		aged := time.Now().Add(-2 * time.Hour)
 		seed(t, s, remoteDir, []time.Time{aged, aged, aged, aged, aged})
 
-		s.RemoteClient = &hookClient{StorageClient: s.RemoteClient, deleteFiles: func(ctx context.Context, paths []store.StoragePath) error {
+		s.RemoteClient = &retentionHookClient{StorageClient: s.RemoteClient, deleteFiles: func(ctx context.Context, paths []store.StoragePath) error {
 			return errors.New("boom")
 		}}
 
@@ -1002,7 +1002,7 @@ func TestStore_L2Compaction(t *testing.T) {
 		var fail atomic.Bool
 		fail.Store(true)
 		inner := s.RemoteClient
-		s.RemoteClient = &hookClient{StorageClient: inner, writeFile: func(ctx context.Context, p store.StoragePath, r io.Reader) error {
+		s.RemoteClient = &retentionHookClient{StorageClient: inner, writeFile: func(ctx context.Context, p store.StoragePath, r io.Reader) error {
 			if p.Level == 2 && fail.Load() {
 				return errors.New("s3 down")
 			}
@@ -1080,7 +1080,7 @@ func TestStore_L2Compaction(t *testing.T) {
 		release := make(chan struct{})
 		var once sync.Once
 		inner := s.RemoteClient
-		s.RemoteClient = &hookClient{StorageClient: inner, writeFile: func(ctx context.Context, p store.StoragePath, r io.Reader) error {
+		s.RemoteClient = &retentionHookClient{StorageClient: inner, writeFile: func(ctx context.Context, p store.StoragePath, r io.Reader) error {
 			if p.Level == 1 {
 				once.Do(func() { close(entered) })
 				<-release
@@ -1520,7 +1520,7 @@ func TestStore_Scheduler_RetriesAfterTransientFailure(t *testing.T) {
 	var fail atomic.Bool
 	fail.Store(true)
 	baseClient := s.RemoteClient
-	s.RemoteClient = &hookClient{StorageClient: baseClient, writeFile: func(ctx context.Context, p store.StoragePath, r io.Reader) error {
+	s.RemoteClient = &retentionHookClient{StorageClient: baseClient, writeFile: func(ctx context.Context, p store.StoragePath, r io.Reader) error {
 		if p.Level == 1 && fail.Load() {
 			return errors.New("s3 down")
 		}
@@ -1677,7 +1677,7 @@ func TestStore_DropDB(t *testing.T) {
 		}
 
 		inner := s.RemoteClient
-		s.RemoteClient = &hookClient{StorageClient: inner, deleteFiles: func(ctx context.Context, paths []store.StoragePath) error {
+		s.RemoteClient = &retentionHookClient{StorageClient: inner, deleteFiles: func(ctx context.Context, paths []store.StoragePath) error {
 			return errors.New("remote delete boom")
 		}}
 

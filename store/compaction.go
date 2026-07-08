@@ -150,7 +150,7 @@ func (s *Store) CompactDBToLevel(ctx context.Context, tx *sql.Tx, cluster, datab
 	case 1:
 		return s.compactDBToL1(ctx, tx, cluster, database)
 	case lfsb.CompactionLevelSnapshot:
-		return s.compactDBToSnapshot(ctx, cluster, database)
+		return s.compactDBToSnapshot(ctx, tx, cluster, database)
 	default:
 		return s.compactDBToLevel(ctx, tx, cluster, database, dstLevel)
 	}
@@ -372,7 +372,7 @@ func (s *Store) compactDBToLevel(ctx context.Context, tx *sql.Tx, cluster, datab
 // compactDBToSnapshot generates a snapshot LTX file which goes from TXID 1 to
 // the current TXID. Returns the path of the newly compacted storage path.
 // Returns ENOCOMPACTION if no compaction occurred.
-func (s *Store) compactDBToSnapshot(ctx context.Context, cluster, database string) (StoragePath, error) {
+func (s *Store) compactDBToSnapshot(ctx context.Context, tx *sql.Tx, cluster, database string) (StoragePath, error) {
 	logger := s.dbLogger(cluster, database)
 
 	// Determine max TXID of the highest non-snapshot level.
@@ -391,6 +391,21 @@ func (s *Store) compactDBToSnapshot(ctx context.Context, cluster, database strin
 		return StoragePath{}, fmt.Errorf("find snapshot storage paths: %w", err)
 	} else if len(paths) > 0 && paths[len(paths)-1].MaxTXID == maxPath.MaxTXID {
 		logger.Debug("no new data, skipping snaphot", slog.String("txid", maxTXID.String()))
+
+		// We're caught up (no new data landed on the highest non-snapshot
+		// level since the last snapshot), so it's now safe to prune anything
+		// that snapshot already covers: the highest non-snapshot level's own
+		// retention (DEF-2/F-05) and any old snapshots past SnapshotRetention.
+		// We wait for this idle/no-op pass (rather than enforcing right after
+		// writing a fresh snapshot) so we never prune source data in the same
+		// cycle it was just folded into a snapshot.
+		if err := s.EnforceRemoteRetention(ctx, cluster, database, s.Levels.MaxLevel(), maxTXID); err != nil {
+			return StoragePath{}, fmt.Errorf("enforce retention (L%d): %w", s.Levels.MaxLevel(), err)
+		}
+		if err := s.EnforceRemoteRetention(ctx, cluster, database, lfsb.CompactionLevelSnapshot, maxTXID); err != nil {
+			return StoragePath{}, fmt.Errorf("enforce snapshot retention: %w", err)
+		}
+
 		return StoragePath{}, lfsb.Errorf(lfsb.ErrorTypeNotFound, lfsb.ENOCOMPACTION, "no compaction") // no new data, skip compaction
 	}
 
@@ -465,6 +480,26 @@ func (s *Store) compactDBToSnapshot(ctx context.Context, cluster, database strin
 		),
 		slog.Duration("elapsed", time.Since(t)),
 	)
+
+	// If this snapshot superseded an earlier one, schedule a follow-up
+	// snapshot-level pass: once no further data has landed on the highest
+	// non-snapshot level by that pass, it will prune the level-3 files and
+	// old snapshots this one just made redundant (see the retention
+	// enforcement in the "no new data" branch above). We defer enforcement by
+	// one pass rather than doing it here so we never delete a source file in
+	// the same cycle it was folded into a snapshot. Skip this for a brand
+	// new database's first-ever snapshot: there is nothing yet to retire, and
+	// requesting one here would leave the level-9 request queue permanently
+	// non-empty for idle databases.
+	if len(paths) > 0 {
+		db, err := findDBByName(ctx, tx, cluster, database)
+		if err != nil {
+			return StoragePath{}, err
+		}
+		if err := requestCompaction(ctx, tx, db.ID, lfsb.CompactionLevelSnapshot, rand.Int()); err != nil {
+			return StoragePath{}, fmt.Errorf("request retention follow-up: %w", err)
+		}
+	}
 
 	return outPath, nil
 }

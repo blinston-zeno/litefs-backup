@@ -1188,7 +1188,6 @@ func TestStore_TopLevelRetention(t *testing.T) {
 	}
 
 	t.Run("MaxLevelIsGCed", func(t *testing.T) {
-		testingutil.SkipUntilFixed(t, "DEF-2: no code path enforces retention on the highest non-snapshot level, so it grows without bound")
 		s, remoteDir := newRetentionStore(t, levels())
 		mustOpen(t, s)
 		blob := testingutil.NewStatefulBlob(0, 512)
@@ -1215,7 +1214,6 @@ func TestStore_TopLevelRetention(t *testing.T) {
 	})
 
 	t.Run("SnapshotsAreGCed", func(t *testing.T) {
-		testingutil.SkipUntilFixed(t, "DEF-2: no code path enforces retention on L9 snapshots, so old snapshots are never garbage collected")
 		s, remoteDir := newRetentionStore(t, levels())
 		mustOpen(t, s)
 		blob := testingutil.NewStatefulBlob(0, 512)

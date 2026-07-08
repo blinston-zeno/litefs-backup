@@ -98,8 +98,13 @@ func (s *Store) EnforceL0Retention(ctx context.Context, tx *sql.Tx, db *DB, maxT
 func (s *Store) EnforceRemoteRetention(ctx context.Context, cluster, database string, level int, maxTXID ltx.TXID) error {
 	t := time.Now()
 
-	lvl := s.Levels[level]
-	minTime := t.Add(-lvl.Retention)
+	// The snapshot level (CompactionLevelSnapshot) isn't part of s.Levels
+	// (see CompactionLevels doc); it has its own retention duration.
+	retention := s.SnapshotRetention
+	if level != lfsb.CompactionLevelSnapshot {
+		retention = s.Levels[level].Retention
+	}
+	minTime := t.Add(-retention)
 
 	logger := s.dbLogger(cluster, database).With(slog.Int("level", level))
 
@@ -117,7 +122,7 @@ func (s *Store) EnforceRemoteRetention(ctx context.Context, cluster, database st
 	for _, path := range allPaths {
 		// If a retention duration is set and the file is within the retention
 		// period then we'll keep the file and all files after it.
-		if lvl.Retention != 0 && path.CreatedAt.After(minTime) {
+		if retention != 0 && path.CreatedAt.After(minTime) {
 			break
 		}
 		deletedPaths = append(deletedPaths, path)

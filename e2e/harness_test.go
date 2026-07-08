@@ -1,14 +1,15 @@
 //go:build e2e
 
 // Package e2e implements the "API-level" end-to-end proof for litefs-backup
-// described in specs/e2e-fuse.md: real lfsb-server + lfsb CLI/client binaries,
-// driven over HTTP, against a real S3-compatible store (MinIO, see
-// docker/docker-compose.test.yml). No FUSE and no litefs binary are needed
-// here -- that's covered separately by scripts/e2e-fuse.sh + docker/docker-compose.e2e.yml
-// (see README "E2E" section), which drives the real litefs primary.
+// (see README "E2E" section): real lfsb-server + lfsb CLI/client binaries,
+// driven over HTTP, against a real S3-compatible store (MinIO). No FUSE and no
+// litefs binary are needed here -- that's covered separately by
+// scripts/e2e-fuse.sh + docker/docker-compose.e2e.yml, which drives the real
+// litefs primary.
 //
-// Run (from the worktree, inside the docker-compose.test.yml "runner"
-// container so MinIO is reachable at $AWS_ENDPOINT_URL_S3):
+// Run against any reachable MinIO/S3 (see .github/workflows/ci.yml for a
+// known-good MinIO service-container recipe) with MinIO reachable at
+// $AWS_ENDPOINT_URL_S3:
 //
 //	LFSB_E2E=1 go test -tags e2e ./e2e/... -v -count=1 -timeout 20m
 //
@@ -146,7 +147,7 @@ type lfsbProc struct {
 
 // startLFSB spawns a real lfsb-server binary against the MinIO instance
 // described by the ambient AWS_ENDPOINT_URL_S3 / credential env (inherited
-// from the calling process -- see docker-compose.test.yml).
+// from the calling process -- see the README "E2E" section).
 func startLFSB(t testing.TB) *lfsbProc {
 	t.Helper()
 	serverBin, _ := buildBinaries(t)

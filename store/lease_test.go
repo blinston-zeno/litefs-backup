@@ -447,6 +447,52 @@ func TestBucketLease_CheckLeaseFence_DetectsLostLease(t *testing.T) {
 	}
 }
 
+// TestBucketLease_CheckLeaseFence_SurvivesSelfRenewal pins the merge-gate
+// fix to G-03's write fence: this Store's OWN heartbeat renewal
+// (tryAcquireOrRenewLease) advances the lease object's ETag while leaving
+// OwnerID unchanged, and must NOT cause checkLeaseFence -- called with a token
+// captured before that renewal, exactly as a long compaction pass does -- to
+// spuriously refuse the write with ELEASE. An ETag-equality fence would
+// livelock any compaction that outlives a single leaseRenewInterval tick (a
+// large snapshot reliably does), so the fence keys on OwnerID identity, not
+// ETag equality.
+func TestBucketLease_CheckLeaseFence_SurvivesSelfRenewal(t *testing.T) {
+	rc := newLeaseMemClient()
+	clock := newTestClock(time.Now())
+	s := newRawLeaseStore(t, rc)
+	s.Now = clock.Now
+	defer func() { _ = s.Close() }()
+
+	// Capture a fencing token exactly as a compaction pass does at entry.
+	token, err := s.checkLease(context.Background())
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+
+	// Simulate the heartbeat goroutine renewing the lease mid-compaction:
+	// same OwnerID, a fresh ExpiresAt, and therefore a NEW ETag.
+	clock.Advance(leaseRenewInterval)
+	if _, ok := s.tryAcquireOrRenewLease(context.Background()); !ok {
+		t.Fatal("self renewal failed")
+	}
+
+	// Sanity-check the premise: the renewal must actually have changed the
+	// ETag, otherwise the test proves nothing about ETag-independence.
+	_, newEtag, err := s.readLease(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if newEtag == token {
+		t.Fatal("test setup: ETag did not change across renewal; cannot exercise the self-renewal fence")
+	}
+
+	// The fence must still pass: we never lost the lease (OwnerID unchanged),
+	// the ETag churn was purely our own renewal.
+	if err := s.checkLeaseFence(context.Background(), token); err != nil {
+		t.Fatalf("[G-03 self-renewal] checkLeaseFence spuriously fenced out our own heartbeat renewal: %v", err)
+	}
+}
+
 // TestNewLeaseOwnerID_RandFailureFallback pins G-25: the crypto/rand-failure
 // fallback in newLeaseOwnerID (previously uncovered) produces the
 // documented pid+nanos identifier rather than panicking or returning an

@@ -97,7 +97,7 @@ func registerCredCleanup(t *testing.T, endpoint string) {
 // TestStorageClient_CredentialEnvE2E round-trips a write through a client
 // built directly from env vars (mirroring ConfigFromEnv -> NewStorageClient
 // -> Open), against the real MinIO harness. MinIO harness creds are
-// minioadmin/minioadmin (docker-compose.test.yml).
+// minioadmin/minioadmin (see .github/workflows/ci.yml's MinIO service).
 func TestStorageClient_CredentialEnvE2E(t *testing.T) {
 	if !*integration {
 		t.Skip("integration tests not enabled, skipping")

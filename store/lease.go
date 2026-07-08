@@ -323,23 +323,38 @@ func (s *Store) checkLease(ctx context.Context) (string, error) {
 }
 
 // checkLeaseFence (G-03) performs a lightweight, read-only re-verification
-// that this Store still holds the bucket lease exactly as it was when token
-// (the ETag returned by an earlier checkLease) was captured. Call it
-// immediately before each remote-mutating write within a single
-// compaction/retention pass so a lease lost or taken over mid-operation
-// aborts that write instead of completing unguarded.
+// that this Store still holds the bucket lease. Call it immediately before
+// each remote-mutating write within a single compaction/retention pass so a
+// lease lost or taken over mid-operation aborts that write instead of
+// completing unguarded.
 //
 // Cheaper than a full checkLease: a single read, no write, so it's safe to
 // call as often as needed without materially adding to lease-related S3
 // traffic under the sqlite write lock.
+//
+// The token parameter (the ETag returned by the pass's earlier checkLease) is
+// retained for call-site provenance but is deliberately NOT required to still
+// equal the current object's ETag: this Store's own heartbeat goroutine
+// renews the lease every leaseRenewInterval, which rewrites the object and
+// advances its ETag while leaving OwnerID unchanged. An ETag-equality fence
+// would therefore spuriously trip (ELEASE) on our OWN renewal and livelock any
+// compaction that outlives a single heartbeat tick -- a large snapshot
+// compaction reliably does, so it would never be able to publish. OwnerID
+// identity is both necessary and sufficient for the safety property the fence
+// exists to enforce: a peer can only take the lease away from us via a CAS
+// takeover that overwrites OwnerID (see tryAcquireOrRenewLease -- takeover is
+// gated on expiredWithGrace and a PutObjectIfMatch), so "OwnerID is still ours
+// AND the lease has not expired past the skew grace" proves no peer currently
+// holds the lease and this write cannot interleave with a peer's.
 func (s *Store) checkLeaseFence(ctx context.Context, token string) error {
-	cur, etag, err := s.readLease(ctx)
+	_ = token
+	cur, _, err := s.readLease(ctx)
 	if err != nil {
 		s.leaseHeld.Store(false)
 		return lfsb.Errorf(lfsb.ErrorTypeConflict, lfsb.ELEASE,
 			"singleton bucket lease no longer readable; refusing remote write: %v", err)
 	}
-	if cur.OwnerID != s.leaseOwnerID || etag != token {
+	if cur.OwnerID != s.leaseOwnerID || cur.expiredWithGrace(s.Now()) {
 		s.leaseHeld.Store(false)
 		return lfsb.Errorf(lfsb.ErrorTypeConflict, lfsb.ELEASE,
 			"singleton bucket lease fenced out mid-operation; refusing remote write")

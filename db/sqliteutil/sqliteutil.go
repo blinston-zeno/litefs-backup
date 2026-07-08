@@ -4,27 +4,84 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"math/rand"
 	"time"
 
+	"github.com/mattn/go-sqlite3"
 	"github.com/superfly/ltx"
 )
 
+// beginImmediateMaxAttempts bounds the retry loop in BeginImmediate (see
+// below). At the backoff schedule used here this allows for several seconds
+// of retrying, comfortably longer than the busy_timeout PRAGMA (driver.go)
+// covers on its own, without ever blocking forever.
+const beginImmediateMaxAttempts = 100
+
 // BeginImmediate returns a transaction that has already acquired the write lock.
+//
+// F-19: db.Begin() first opens an ordinary deferred transaction (no locks
+// taken yet); the "ROLLBACK; BEGIN IMMEDIATE" hack below then upgrades it to
+// hold the write lock. Under concurrent writers this upgrade can be rejected
+// with SQLITE_BUSY (including the BUSY_SNAPSHOT sub-case, which arises
+// specifically from this deferred-then-upgraded pattern) even though the
+// `busy_timeout` PRAGMA (driver.go) is set: busy_timeout drives sqlite's
+// built-in busy handler for ordinary lock waits, but does not, by itself,
+// guarantee this begin/upgrade dance always succeeds before it gives up,
+// and go-sqlite3 surfaces both as the same "database is locked" error. That
+// let concurrent writes to different databases intermittently fail instead
+// of just waiting their turn. Retry (with jittered backoff, starting a fresh
+// transaction each attempt) on that specific, transient class of error so
+// callers only ever see it after genuinely exhausting the retry budget.
 func BeginImmediate(db *sql.DB) (*sql.Tx, error) {
-	tx, err := db.Begin()
-	if err != nil {
-		return nil, err
-	}
+	var lastErr error
+	for attempt := 0; attempt < beginImmediateMaxAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(beginImmediateBackoff(attempt))
+		}
 
-	// HACK: This resets the transaction so that it starts with a write lock.
-	// See: https://github.com/mattn/go-sqlite3/issues/400#issuecomment-598953685
-	if _, err = tx.Exec("ROLLBACK; BEGIN IMMEDIATE"); err != nil {
-		_ = tx.Rollback()
-		return nil, err
-	}
+		tx, err := db.Begin()
+		if err != nil {
+			return nil, err
+		}
 
-	return tx, nil
+		// HACK: This resets the transaction so that it starts with a write lock.
+		// See: https://github.com/mattn/go-sqlite3/issues/400#issuecomment-598953685
+		if _, err = tx.Exec("ROLLBACK; BEGIN IMMEDIATE"); err != nil {
+			_ = tx.Rollback()
+
+			if isBusyError(err) {
+				lastErr = err
+				continue
+			}
+			return nil, err
+		}
+
+		return tx, nil
+	}
+	return nil, fmt.Errorf("begin immediate: exceeded %d attempts, still busy: %w", beginImmediateMaxAttempts, lastErr)
+}
+
+// isBusyError reports whether err is a transient SQLITE_BUSY (or a
+// sub-code of it, e.g. SQLITE_BUSY_SNAPSHOT) that is safe to retry with a
+// fresh transaction.
+func isBusyError(err error) bool {
+	var sqliteErr sqlite3.Error
+	if errors.As(err, &sqliteErr) {
+		return sqliteErr.Code == sqlite3.ErrBusy
+	}
+	return false
+}
+
+// beginImmediateBackoff returns a small, jittered, capped backoff for retry
+// attempt n (1-indexed by caller).
+func beginImmediateBackoff(attempt int) time.Duration {
+	base := time.Duration(attempt) * 2 * time.Millisecond
+	if base > 50*time.Millisecond {
+		base = 50 * time.Millisecond
+	}
+	return base + time.Duration(rand.Intn(5))*time.Millisecond
 }
 
 // Time represents a SQLite-specific implementation of non-nullable time.Time.

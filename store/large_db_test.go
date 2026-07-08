@@ -1038,10 +1038,6 @@ func TestLargeDB_MemStoreDatabase(t *testing.T) {
 	if testing.Short() {
 		t.Skip("long running test, skipping in short mode")
 	}
-	testingutil.SkipUntilFixed(t, "F1: Store.WriteTx (store/store.go) buffers the entire LTX page set in "+
-		"memory before opening the sqlite tx, so StoreDatabase of an N-byte DB needs >= N bytes of heap; "+
-		"an OOM risk on small EC2 instances for POST /db/upload of a large database")
-
 	path := sharedTestDB(t, "100mb", 100<<20)
 	s := newOpenStore(t, t.TempDir())
 
@@ -1068,10 +1064,6 @@ func TestLargeDB_MemRestore(t *testing.T) {
 	if testing.Short() {
 		t.Skip("long running test, skipping in short mode")
 	}
-	testingutil.SkipUntilFixed(t, "F2: RestoreToTx streams the snapshot to a temp file but then feeds it "+
-		"through WriteTx, which buffers every page in memory (same root cause as F1); PITR restore of a "+
-		"large DB is an OOM risk exactly when you need it most")
-
 	pathA := sharedTestDB(t, "100mb", 100<<20)
 	pathB := secondaryFixture(t, 100<<20)
 

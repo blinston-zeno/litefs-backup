@@ -123,6 +123,16 @@ func writeLTXPageRangeTo(ctx context.Context, tx DBTX, db *DB, minTXID, maxTXID 
 	if err != nil {
 		return ltx.Header{}, ltx.Trailer{}, fmt.Errorf("query pages: %w", err)
 	}
+	// F-20: this rows result set can run to hundreds of thousands of rows for
+	// a large database; without an explicit Close, an early return from the
+	// loop below (scan/encode error) leaves the *sql.Rows - and the
+	// connection it holds - open indefinitely instead of returning it to the
+	// pool, which can starve database/sql's connection pool under load
+	// (goroutines parked waiting on a connection that will never be
+	// released). The happy path (Next() exhausted) already auto-closes, but
+	// we make it explicit and unconditional here to match every other query
+	// in this package.
+	defer func() { _ = rows.Close() }()
 
 	pageData := make([]byte, db.PageSize)
 	var prevPgno uint32
@@ -241,7 +251,13 @@ func compactPagesBefore(ctx context.Context, tx DBTX, dbID int, txID ltx.TXID) e
 	return rows.Close()
 }
 
-func insertPages(ctx context.Context, tx DBTX, db *DB, txn *Txn, pages []*WriteTxPage) (ltx.Checksum, error) {
+// insertPages streams pages one at a time from dec and inserts them into the
+// pages table, applying the same rolling-checksum/dedup logic as before.
+// Pages are decoded and inserted incrementally (bounded, O(pageSize) memory)
+// rather than being buffered in their entirety ahead of time, so a
+// multi-hundred-MB/GB LTX file does not require holding the whole decoded
+// page set in memory (F1/F2, store/store.go WriteTx / RestoreToTx).
+func insertPages(ctx context.Context, tx DBTX, db *DB, txn *Txn, dec *ltx.Decoder) (ltx.Checksum, error) {
 	prevPageStmt, err := tx.PrepareContext(ctx, `
 		SELECT data
 		FROM pages
@@ -265,40 +281,55 @@ func insertPages(ctx context.Context, tx DBTX, db *DB, txn *Txn, pages []*WriteT
 	// is correct.
 	postApplyChecksum := txn.PreApplyChecksum
 
+	// data/prevPageData are reused across iterations (a single pageSize-sized
+	// buffer each) rather than allocated per page, so peak memory here stays
+	// O(pageSize) regardless of how many pages the LTX file contains.
+	// insertStmt.ExecContext runs synchronously (the driver has consumed/
+	// copied the bytes by the time it returns), so it's safe to overwrite
+	// data on the next loop iteration.
+	data := make([]byte, txn.PageSize)
 	prevPageData := make([]byte, txn.PageSize)
-	for _, page := range pages {
+	for {
+		var h ltx.PageHeader
+		if err := dec.DecodePage(&h, data); err == io.EOF {
+			break
+		} else if err != nil {
+			return 0, lfsb.Errorf(lfsb.ErrorTypeValidation, "EBADLTX", "decode page: %s", err)
+		}
+		pgno := h.Pgno
+
 		// Skip if previous version of the page is the same.
-		if page.Pgno <= db.Commit {
-			if err := prevPageStmt.QueryRowContext(ctx, db.ID, page.Pgno, db.TXID).Scan(&prevPageData); err == sql.ErrNoRows {
-				return 0, lfsb.Errorf(lfsb.ErrorTypeConflict, "ENOPREVPAGE", "prev page %d not found @ %s", page.Pgno, db.TXID)
+		if pgno <= db.Commit {
+			if err := prevPageStmt.QueryRowContext(ctx, db.ID, pgno, db.TXID).Scan(&prevPageData); err == sql.ErrNoRows {
+				return 0, lfsb.Errorf(lfsb.ErrorTypeConflict, "ENOPREVPAGE", "prev page %d not found @ %s", pgno, db.TXID)
 			} else if err != nil {
-				return 0, fmt.Errorf("read prev page %d @ %s: %w", page.Pgno, db.TXID, err)
+				return 0, fmt.Errorf("read prev page %d @ %s: %w", pgno, db.TXID, err)
 			}
 
 			// If the new page and previous page have the same data then we
 			// can discard the new page.
-			if bytes.Equal(page.Data, prevPageData) {
+			if bytes.Equal(data, prevPageData) {
 				continue
 			}
 
 			// Remove old page checksum.
-			prevChksum := ltx.ChecksumPage(page.Pgno, prevPageData)
+			prevChksum := ltx.ChecksumPage(pgno, prevPageData)
 			postApplyChecksum = ltx.ChecksumFlag | (postApplyChecksum ^ prevChksum)
 		}
 
 		// Add new page checksum.
-		chksum := ltx.ChecksumPage(page.Pgno, page.Data)
+		chksum := ltx.ChecksumPage(pgno, data)
 		postApplyChecksum = ltx.ChecksumFlag | (postApplyChecksum ^ chksum)
 
 		if _, err := insertStmt.ExecContext(ctx,
 			db.ID,
-			page.Pgno,
+			pgno,
 			txn.MinTXID,
 			txn.MaxTXID,
 			sqliteutil.Checksum(chksum),
-			page.Data,
+			data,
 		); err != nil {
-			return 0, fmt.Errorf("insert page %d: %w", page.Pgno, err)
+			return 0, fmt.Errorf("insert page %d: %w", pgno, err)
 		}
 	}
 

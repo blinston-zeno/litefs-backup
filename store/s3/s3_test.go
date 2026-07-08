@@ -170,7 +170,7 @@ func TestStorageClient_Levels(t *testing.T) {
 			t.Fatalf("unexpected error: %s", err)
 		}
 	})
-	t.Run("ErrClusterRequired", func(t *testing.T) {
+	t.Run("ErrDatabaseRequired", func(t *testing.T) {
 		client := newOpenStorageClient(t)
 		if _, err := client.Levels(context.Background(), "cluster0", ""); err != lfsb.ErrDatabaseRequired {
 			t.Fatalf("unexpected error: %s", err)

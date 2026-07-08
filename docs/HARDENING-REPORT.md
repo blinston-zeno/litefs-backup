@@ -260,3 +260,36 @@ goroutine-lifecycle, singleton, and SDK-v2 modernization are done; and the one
 remaining low-severity check/restore disagreement (F-21) is now fixed and pinned.
 The residual risk is operational and is captured as a concrete go-live checklist
 in `docs/PRODUCTION-READINESS.md`.
+
+---
+
+## 8. Security review
+
+An independent security review of the hardened code found **no confidentiality,
+integrity, or auth-bypass issues** and judged it **acceptable for a
+private-network singleton production deployment**. Verified strong: constant-time
+auth token compare (SHA-256 + `subtle.ConstantTimeCompare`, no-auth default
+loudly warned); AWS credentials never logged and fail-fast at boot; SDK-v2 keeps
+TLS + full checksum integrity on for real S3 and scopes path-style/relaxed
+checksums to explicit custom endpoints only; identifier validation closes
+path-traversal/injection; the singleton `flock` is kernel-auto-released
+(stale-proof).
+
+The review's actionable (availability / defense-in-depth) items were then fixed
+(commit `d4059b3`):
+
+- **Request-body size cap** — new optional `LFSB_MAX_BODY_BYTES` (0 = unlimited,
+  preserving large-upload behavior); when set, `POST /db/tx` and `POST /db/upload`
+  reject over-cap bodies with `400 EBODYTOOLARGE` instead of spooling unbounded to
+  disk (disk-fill DoS).
+- **Generic 500 bodies** — untyped internal errors are logged server-side and
+  returned to clients as a generic `"internal error"` (no S3/sqlite/temp-path
+  leakage); typed `lfsb.Error` messages are preserved.
+- **HTTP server timeouts** — `ReadHeaderTimeout` (10s) + `IdleTimeout` (120s) close
+  the Slowloris window; `ReadTimeout`/`WriteTimeout` are deliberately left unset so
+  legitimate multi-GB snapshot/upload streams are never truncated.
+
+Remaining items are documented low/info notes (operator-choice `http://` endpoints,
+deprecated static-cred path, the `minio` test-only dependency under the `tools`
+build tag which is **not** compiled into the shipped binaries). Full review:
+`../litefs-backup-hardening/recon/security-review.md`.

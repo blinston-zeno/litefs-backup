@@ -1,0 +1,226 @@
+package lfsb_test
+
+import (
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+
+	lfsb "github.com/stephen/litefs-backup"
+	"github.com/stephen/litefs-backup/internal/testingutil"
+)
+
+// clearLfsbEnv unsets every env var ConfigFromEnv reads, so each subtest
+// starts from a clean slate regardless of what the harness (or a dev shell)
+// happens to export.
+func clearLfsbEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{"LFSB_DATA_PATH", "LFSB_BIND", "BUCKET_NAME",
+		"AWS_ENDPOINT_URL_S3", "SENTRY_DSN"} {
+		t.Setenv(k, "")
+	}
+}
+
+// TestConfigFromEnv pins ConfigFromEnv's current (mostly-undocumented)
+// behavior: five env vars read, two required (blank == unset), no
+// trimming/validation of any value, and a fixed validation order.
+func TestConfigFromEnv(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		env     map[string]string
+		want    *lfsb.Config
+		wantErr *lfsb.Error
+	}{
+		{
+			name: "AllSet",
+			env: map[string]string{
+				"LFSB_DATA_PATH":      "/tmp/lfsb",
+				"LFSB_BIND":           "127.0.0.1:9999",
+				"BUCKET_NAME":         "b",
+				"AWS_ENDPOINT_URL_S3": "http://minio:9000",
+				"SENTRY_DSN":          "https://k@sentry.example/1",
+			},
+			want: &lfsb.Config{
+				Path:       "/tmp/lfsb",
+				Address:    "127.0.0.1:9999",
+				S3Bucket:   "b",
+				S3Endpoint: "http://minio:9000",
+				SentryDSN:  "https://k@sentry.example/1",
+			},
+		},
+		{
+			name: "MinimalSet_Defaults",
+			env: map[string]string{
+				"LFSB_DATA_PATH": "/tmp/lfsb",
+				"BUCKET_NAME":    "b",
+			},
+			want: &lfsb.Config{
+				Path:       "/tmp/lfsb",
+				Address:    ":2200",
+				S3Bucket:   "b",
+				S3Endpoint: "",
+				SentryDSN:  "",
+			},
+		},
+		{
+			name: "MissingDataPath",
+			env: map[string]string{
+				"BUCKET_NAME": "b",
+			},
+			wantErr: lfsb.Errorf(lfsb.ErrorTypeValidation, "EINVALIDCONFIG", "LFSB_DATA_PATH must be set"),
+		},
+		{
+			name: "BlankDataPath",
+			env: map[string]string{
+				"LFSB_DATA_PATH": "",
+				"BUCKET_NAME":    "b",
+			},
+			wantErr: lfsb.Errorf(lfsb.ErrorTypeValidation, "EINVALIDCONFIG", "LFSB_DATA_PATH must be set"),
+		},
+		{
+			name: "MissingBucket",
+			env: map[string]string{
+				"LFSB_DATA_PATH": "/tmp/lfsb",
+			},
+			wantErr: lfsb.Errorf(lfsb.ErrorTypeValidation, "EINVALIDCONFIG", "BUCKET_NAME must be set"),
+		},
+		{
+			name: "BlankBucket",
+			env: map[string]string{
+				"LFSB_DATA_PATH": "/tmp/lfsb",
+				"BUCKET_NAME":    "",
+			},
+			wantErr: lfsb.Errorf(lfsb.ErrorTypeValidation, "EINVALIDCONFIG", "BUCKET_NAME must be set"),
+		},
+		{
+			// Pins the short-circuit validation order: LFSB_DATA_PATH is
+			// checked before BUCKET_NAME, so when both are missing the
+			// operator-visible error is about LFSB_DATA_PATH, not
+			// BUCKET_NAME. Future refactors that reorder validation would
+			// silently change the error operators see first.
+			name:    "BothMissing_DataPathWinsOrder",
+			env:     map[string]string{},
+			wantErr: lfsb.Errorf(lfsb.ErrorTypeValidation, "EINVALIDCONFIG", "LFSB_DATA_PATH must be set"),
+		},
+		{
+			name: "BlankBind_UsesDefault",
+			env: map[string]string{
+				"LFSB_DATA_PATH": "/tmp/lfsb",
+				"BUCKET_NAME":    "b",
+				"LFSB_BIND":      "",
+			},
+			want: &lfsb.Config{
+				Path:     "/tmp/lfsb",
+				Address:  ":2200",
+				S3Bucket: "b",
+			},
+		},
+		{
+			// FINDING (hardening gap, documented not fixed): whitespace
+			// paths are accepted verbatim. This "works" until store.Open
+			// creates garbage directories from it.
+			name: "WhitespaceDataPath_AcceptedVerbatim",
+			env: map[string]string{
+				"LFSB_DATA_PATH": "   ",
+				"BUCKET_NAME":    "b",
+			},
+			want: &lfsb.Config{
+				Path:     "   ",
+				Address:  ":2200",
+				S3Bucket: "b",
+			},
+		},
+		{
+			// FINDING (hardening gap, documented not fixed): garbage bucket
+			// names are accepted verbatim; the SDK will fail much later.
+			name: "WhitespaceBucket_AcceptedVerbatim",
+			env: map[string]string{
+				"LFSB_DATA_PATH": "/tmp/lfsb",
+				"BUCKET_NAME":    " my bucket ",
+			},
+			want: &lfsb.Config{
+				Path:     "/tmp/lfsb",
+				Address:  ":2200",
+				S3Bucket: " my bucket ",
+			},
+		},
+		{
+			// FINDING (hardening gap, documented not fixed): endpoint URL
+			// syntax is entirely unvalidated; a malformed value surfaces
+			// only as an SDK request failure later.
+			name: "EndpointPassThrough_NotValidated",
+			env: map[string]string{
+				"LFSB_DATA_PATH":      "/tmp/lfsb",
+				"BUCKET_NAME":         "b",
+				"AWS_ENDPOINT_URL_S3": "not a url",
+			},
+			want: &lfsb.Config{
+				Path:       "/tmp/lfsb",
+				Address:    ":2200",
+				S3Bucket:   "b",
+				S3Endpoint: "not a url",
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			clearLfsbEnv(t)
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+
+			got, err := lfsb.ConfigFromEnv()
+
+			if tt.wantErr != nil {
+				if !errors.Is(err, tt.wantErr) {
+					t.Fatalf("err=%v, want match for %v", err, tt.wantErr)
+				}
+				if got != nil {
+					t.Fatalf("got=%#v, want nil config on error", got)
+				}
+				if code := lfsb.ErrorCode(err); code != "EINVALIDCONFIG" {
+					t.Fatalf("ErrorCode=%q, want EINVALIDCONFIG", code)
+				}
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			// Config has exactly five fields today; DeepEqual will catch
+			// any future field silently gaining an env-derived default.
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("got=%#v, want %#v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestConfigFromEnv_RequiresRegion is a RED/defect-exposing test.
+//
+// FINDING C12: the README documents AWS_REGION as "required"
+// (README.md:199) but ConfigFromEnv never reads or validates it — a missing
+// region is not caught at config/startup time. It only surfaces later as a
+// runtime "MissingRegion" failure on the first S3 request (see the E2E twin
+// TestStorageClient_CredentialEnvE2E/NoRegion_DeferredFailure and the
+// s3-client-level twin TestStorageClient_Open_FailsFastWithoutCredentials's
+// sibling in s3_internal_test.go). Severity: High — backups can silently
+// stop shipping after a green boot.
+func TestConfigFromEnv_RequiresRegion(t *testing.T) {
+	testingutil.SkipUntilFixed(t, "C12: AWS_REGION documented required but never validated by ConfigFromEnv")
+
+	clearLfsbEnv(t)
+	t.Setenv("LFSB_DATA_PATH", "/tmp/lfsb")
+	t.Setenv("BUCKET_NAME", "b")
+	t.Setenv("AWS_REGION", "")
+
+	_, err := lfsb.ConfigFromEnv()
+	if err == nil {
+		t.Fatal("expected error when AWS_REGION is unset, got nil")
+	}
+	if code := lfsb.ErrorCode(err); code != "EINVALIDCONFIG" {
+		t.Fatalf("ErrorCode=%q, want EINVALIDCONFIG", code)
+	}
+	if got := err.Error(); !strings.Contains(strings.ToUpper(got), "AWS_REGION") {
+		t.Fatalf("error %q does not mention AWS_REGION", got)
+	}
+}

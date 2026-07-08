@@ -75,9 +75,11 @@ COPY --from=builder /out/lfsb-server /usr/local/bin/lfsb-server
 COPY --from=builder /out/lfsb        /usr/local/bin/lfsb
 COPY --from=builder /out/ltx         /usr/local/bin/ltx
 
-# NOTE the trailing slash on LFSB_DATA_PATH: store.Store.Open places the
-# metadata sqlite at filepath.Dir(path)/server.db, so "/data/" -> /data/server.db
-# but "/data" -> /server.db (EACCES as non-root). Keep the slash.
+# NOTE: the trailing slash on LFSB_DATA_PATH is cosmetic only. Post-F-11,
+# store.Store places the metadata sqlite at filepath.Join(s.path,
+# "server.db"), which normalizes away a trailing slash, so "/data" and
+# "/data/" both resolve to /data/server.db. See DEPLOYMENT.md, which uses
+# the no-slash form (/var/lib/lfsb).
 ENV LFSB_DATA_PATH=/data/ \
     LFSB_BIND=:2200
 

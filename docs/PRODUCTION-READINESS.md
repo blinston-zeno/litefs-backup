@@ -4,8 +4,7 @@ A concrete, checkable go-live runbook for standing up the **singleton
 `lfsb-server`** and wiring the existing five-service LiteFS cluster to it for
 continuous backup + PITR.
 
-This checklist is tailored to the real topology in
-[`recon/current-setup.md`](../recon/current-setup.md): five static-lease
+This checklist is tailored to the real production topology: five static-lease
 `litefs@<service>.service` instances, IP-based primary election, mounts under
 `/mnt/litefs/<service>/{ro,rw}`, config at `/etc/litefs/litefs.yml` + per-service
 `/etc/litefs/<service>.env`, **no backup wired today**. Full step-by-step

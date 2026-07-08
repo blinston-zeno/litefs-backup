@@ -293,3 +293,67 @@ Remaining items are documented low/info notes (operator-choice `http://` endpoin
 deprecated static-cred path, the `minio` test-only dependency under the `tools`
 build tag which is **not** compiled into the shipped binaries). Full review:
 `../litefs-backup-hardening/recon/security-review.md`.
+
+---
+
+## 9. Production-gate fixes (final gate, 2026-07-08)
+
+A final production-deployment gate re-reviewed the hardened branch across six
+dimensions and produced 25 verified findings (2 HIGH, 8 MEDIUM, 12 LOW, 3
+INFO). All 25 were fixed on three parallel branches
+(`harden-gate-engine`/`-http`/`-docs`) and merged into `hardening`. Headline
+items:
+
+- **Lease takeover is now a true CAS (G-01).** The expired-lease *takeover*
+  path was a last-writer-wins unconditional `PutObject` — two Stores observing
+  the same expired lease could both come away holding it (split-brain
+  double-write). Added an `IfMatch:<etag>` conditional-write S3 primitive
+  (`PutObjectIfMatch`); renewal/takeover/corrupt-recovery all go through it, so
+  the loser gets `PreconditionFailed` → `ELEASE` and backs off. The ≤1-holder
+  invariant is proven by concurrent unit tests (cold-start race, takeover after
+  expiry) and a head-to-head two-Store integration test.
+- **Destructive remote-delete paths are fenced (G-02).**
+  `DropDB`/`DeleteCluster`/`sweepRemoteDB` now `checkLease` before deleting
+  remote files, matching compaction/retention.
+- **Every remote write re-verifies the lease (G-03).** A fencing check runs
+  immediately before each `WriteFile`/`DeleteFiles` in a compaction/retention
+  pass, so a lease lost mid-operation aborts the write.
+- **Lease recovery is self-healing and skew-tolerant (G-05/G-11/G-12/G-13).** A
+  corrupt lease doc is CAS-reclaimable instead of wedging the primary forever;
+  compaction monitors drain (`compactionWG`) before the lease is released on
+  `Close`; a 5s skew grace guards the takeover decision; release is bounded and
+  conditional.
+- **HTTP hardening (G-06/G-07/G-15/G-16/G-17).** Sliding per-read body deadline
+  (slow-body DoS); no-token mode reads `?cluster=` for LiteFS-client parity;
+  JSON 404/405; `POST /db/tx` never 500s a durably-committed write; snapshot
+  errors in the pre-first-byte window still yield a JSON error.
+- **Boot/config/docs (G-08/G-09/G-19/G-20/G-21/G-22/G-23).** `AWS_REGION`
+  fail-fast moved to the SDK-resolved region (IMDS works as documented); the
+  README install one-liner and release asset name reconciled; stale "Known
+  issues" and dangling doc/CI references corrected; a build-only Docker lane
+  added to CI.
+
+### Merge-gate adversarial fix
+
+The merge itself was adversarially re-reviewed, concentrated on the
+lease-fencing changes. One defect was introduced by the G-03 fence as written:
+`checkLeaseFence` refused a write on `etag != token`, but a holding Store's own
+heartbeat renews the lease every 10s (advancing the object's ETag while leaving
+`OwnerID` ours). Any compaction outliving one heartbeat tick — a large snapshot
+reliably does — would fence *itself* out with `ELEASE` and never publish (a
+self-inflicted livelock). The fence was corrected to key on `OwnerID` identity
++ non-expiry, which is necessary and sufficient (a peer can only take the lease
+via a CAS takeover that overwrites `OwnerID`); the ≤1-holder invariant is
+enforced by the CAS in `tryAcquireOrRenewLease`, not by the fence. Regression:
+`TestBucketLease_CheckLeaseFence_SurvivesSelfRenewal`.
+
+### Final verification (bookworm/arm64)
+
+- `go build ./... && go vet ./... && go test ./... -count=1` — **green**.
+- `go test ./store/s3 -integration -count=1` (real MinIO) — **green**.
+- `LFSB_RUN_FINDINGS=1 go test ./... -count=1` — **green**, **0**
+  `SkipUntilFixed` call sites (no guarded reproductions remain).
+- `make e2e-fuse` (real litefs primary + FUSE + MinIO, PITR by txid and
+  timestamp) — **PASS**.
+
+**Go/no-go: GO** for a strictly-orchestrated singleton deployment.

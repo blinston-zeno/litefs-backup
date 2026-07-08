@@ -519,7 +519,6 @@ func TestStore_EnforceL0Retention(t *testing.T) {
 	})
 
 	t.Run("InWindowTxnsSurvive", func(t *testing.T) {
-		testingutil.SkipUntilFixed(t, "DEF-1: EnforceL0Retention deletes all txns before the L1-compacted maxTXID rather than before the retention-window boundary txn, wiping local txns still inside the retention window")
 		s, db, now, _ := setup(t)
 		var err error
 		s.WithTestTx(t, func(tx *sql.Tx) {
@@ -566,7 +565,11 @@ func TestStore_EnforceL0Retention(t *testing.T) {
 		s, db, now, _ := setup(t)
 		var err error
 		s.WithTestTx(t, func(tx *sql.Tx) {
-			err = s.EnforceL0Retention(context.Background(), tx, db, 99, now.Add(-1*time.Minute))
+			// Window boundary must be past every local txn (including the
+			// newest, 1m old) so all of them are eligible for pruning; only
+			// then does the huge maxTXID drive a full wipe that the guard
+			// must reject.
+			err = s.EnforceL0Retention(context.Background(), tx, db, 99, now.Add(time.Minute))
 		})
 		if err == nil || !strings.Contains(err.Error(), "cannot delete all txns") {
 			t.Fatalf("unexpected error: %v", err)

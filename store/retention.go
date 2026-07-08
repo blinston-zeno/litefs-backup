@@ -81,11 +81,22 @@ func (s *Store) EnforceL0Retention(ctx context.Context, tx *sql.Tx, db *DB, maxT
 			return nil
 		}
 	} else if txn.MaxTXID <= maxTXID {
-		if err := deleteTxnsBeforeMaxTXID(ctx, tx, db.ID, maxTXID); err != nil {
-			return fmt.Errorf("delete txns before %s: %w", maxTXID, err)
+		// Only prune local txns that are BOTH already durable in remote
+		// storage (bounded by maxTXID) AND older than the L0 retention window
+		// (bounded by txn.MaxTXID, the newest txn that has aged out of the
+		// window). Cap the cutoff at maxTXID so the anchor txn at maxTXID -
+		// the most recently L1-compacted txn - always survives locally, and
+		// cap it at txn.MaxTXID+1 so txns still inside the retention window
+		// are never pruned just because a later txn is already durable.
+		cutoff := txn.MaxTXID + 1
+		if maxTXID < cutoff {
+			cutoff = maxTXID
 		}
-		if err := compactPagesBefore(ctx, tx, db.ID, maxTXID); err != nil {
-			return fmt.Errorf("compact pages before %s: %w", maxTXID, err)
+		if err := deleteTxnsBeforeMaxTXID(ctx, tx, db.ID, cutoff); err != nil {
+			return fmt.Errorf("delete txns before %s: %w", cutoff, err)
+		}
+		if err := compactPagesBefore(ctx, tx, db.ID, cutoff); err != nil {
+			return fmt.Errorf("compact pages before %s: %w", cutoff, err)
 		}
 	}
 

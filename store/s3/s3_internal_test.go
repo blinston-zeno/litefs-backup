@@ -2,9 +2,14 @@ package s3
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"path/filepath"
 	"testing"
 
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	lfsb "github.com/stephen/litefs-backup"
 )
 
@@ -303,5 +308,67 @@ func TestStorageClient_Open_FailsFastWithoutRegion(t *testing.T) {
 		t.Fatal("expected Open() to return an error when no region is configured, got nil")
 	} else if lfsb.ErrorCode(err) != "EMISSINGREGION" {
 		t.Fatalf("ErrorCode(err)=%q, want EMISSINGREGION (err=%v)", lfsb.ErrorCode(err), err)
+	}
+}
+
+// TestIsPreconditionFailed (G-10) pins isPreconditionFailed's two-branch
+// mapping -- the modeled smithy.APIError case (what a real S3/MinIO 412
+// normally deserializes to) and the belt-and-braces raw-HTTP-status
+// fallback (some S3-compatible providers report a 412 without a modeled
+// error type; see mapNotFound's equivalent fallback for 404) -- with
+// synthetic errors, independent of any real backend. Previously only ever
+// exercised indirectly by a single MinIO integration test.
+func TestIsPreconditionFailed(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{
+			name: "ModeledAPIError_PreconditionFailed",
+			err:  &smithy.GenericAPIError{Code: "PreconditionFailed", Message: "at least one of the pre-conditions you specified did not hold"},
+			want: true,
+		},
+		{
+			name: "ModeledAPIError_OtherCode",
+			err:  &smithy.GenericAPIError{Code: "NoSuchKey", Message: "not found"},
+			want: false,
+		},
+		{
+			name: "RawResponseError_412",
+			err: &awshttp.ResponseError{
+				ResponseError: &smithyhttp.ResponseError{
+					Response: &smithyhttp.Response{Response: &http.Response{StatusCode: http.StatusPreconditionFailed}},
+					Err:      errors.New("precondition failed"),
+				},
+			},
+			want: true,
+		},
+		{
+			name: "RawResponseError_OtherStatus",
+			err: &awshttp.ResponseError{
+				ResponseError: &smithyhttp.ResponseError{
+					Response: &smithyhttp.Response{Response: &http.Response{StatusCode: http.StatusForbidden}},
+					Err:      errors.New("access denied"),
+				},
+			},
+			want: false,
+		},
+		{
+			name: "UnrelatedError",
+			err:  errors.New("boom"),
+			want: false,
+		},
+		{
+			name: "Nil",
+			err:  nil,
+			want: false,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isPreconditionFailed(tt.err); got != tt.want {
+				t.Fatalf("isPreconditionFailed(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
 	}
 }

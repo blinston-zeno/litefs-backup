@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -124,10 +125,25 @@ func (c *StorageClient) Open(ctx context.Context) (err error) {
 			o.BaseEndpoint = aws.String(c.endpoint)
 			o.UsePathStyle = true // replaces v1 S3ForcePathStyle
 
+			// G-14: a custom endpoint is commonly reached over a private/VPC
+			// network, but a plaintext http:// endpoint still sends
+			// SigV4-signed requests and all backup LTX data in cleartext.
+			// This can't be rejected outright (some deployments legitimately
+			// terminate TLS in front of an http-only backend on a trusted
+			// private network), so warn loudly rather than failing open
+			// silently.
+			if u, err := url.Parse(c.endpoint); err != nil || u.Scheme != "https" {
+				slog.Warn("AWS_ENDPOINT_URL_S3 is not https: backup data and signed requests will be sent in cleartext",
+					slog.String("endpoint", c.endpoint))
+			}
+
 			// Jan-2025 SDK default flex-checksums (CRC32 on every PUT,
 			// validation on GET) break older S3-compatible providers
 			// (MinIO and others). Real AWS S3 (no custom endpoint) keeps
-			// full integrity protection.
+			// full integrity protection. NOTE: this checksum downgrade only
+			// applies on this custom-endpoint path -- real AWS S3 (the
+			// `if c.endpoint != ""` branch not taken) always keeps the SDK's
+			// default full checksum validation.
 			o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 			o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
 		}
@@ -378,9 +394,9 @@ func (c *StorageClient) Iterator(ctx context.Context, cluster, database string, 
 // If-None-Match: "*" conditional-create, also supported by MinIO). Returns
 // an *lfsb.Error (ErrorTypeConflict, lfsb.ELEASE) if an object already
 // exists at key. key is an arbitrary raw path (e.g. the singleton lease
-// key), NOT a StoragePath.
-func (c *StorageClient) PutIfAbsent(ctx context.Context, key string, data []byte) error {
-	_, err := c.svc.PutObject(ctx, &s3.PutObjectInput{
+// key), NOT a StoragePath. On success, returns the new object's ETag.
+func (c *StorageClient) PutIfAbsent(ctx context.Context, key string, data []byte) (string, error) {
+	out, err := c.svc.PutObject(ctx, &s3.PutObjectInput{
 		Bucket:      aws.String(c.bucket),
 		Key:         aws.String(key),
 		Body:        bytes.NewReader(data),
@@ -388,11 +404,11 @@ func (c *StorageClient) PutIfAbsent(ctx context.Context, key string, data []byte
 	})
 	if err != nil {
 		if isPreconditionFailed(err) {
-			return lfsb.Errorf(lfsb.ErrorTypeConflict, lfsb.ELEASE, "object already exists: %s", key)
+			return "", lfsb.Errorf(lfsb.ErrorTypeConflict, lfsb.ELEASE, "object already exists: %s", key)
 		}
-		return err
+		return "", err
 	}
-	return nil
+	return aws.ToString(out.ETag), nil
 }
 
 // isPreconditionFailed reports whether err is S3's response to a failed
@@ -408,39 +424,68 @@ func isPreconditionFailed(err error) bool {
 	return errors.As(err, &re) && re.HTTPStatusCode() == http.StatusPreconditionFailed
 }
 
-// GetObject reads the raw bytes of the object at key (an arbitrary raw path,
-// NOT a StoragePath). Returns os.ErrNotExist if key doesn't exist.
-func (c *StorageClient) GetObject(ctx context.Context, key string) ([]byte, error) {
+// GetObjectWithETag reads the raw bytes of the object at key (an arbitrary
+// raw path, NOT a StoragePath) along with its current ETag. Returns
+// os.ErrNotExist if key doesn't exist.
+func (c *StorageClient) GetObjectWithETag(ctx context.Context, key string) ([]byte, string, error) {
 	out, err := c.svc.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(c.bucket),
 		Key:    aws.String(key),
 	})
 	if err != nil {
-		return nil, mapNotFound(err)
+		return nil, "", mapNotFound(err)
 	}
 	defer func() { _ = out.Body.Close() }()
-	return io.ReadAll(out.Body)
+	data, err := io.ReadAll(out.Body)
+	if err != nil {
+		return nil, "", err
+	}
+	return data, aws.ToString(out.ETag), nil
 }
 
-// PutObject unconditionally creates or overwrites the object at key (an
-// arbitrary raw path, NOT a StoragePath).
-func (c *StorageClient) PutObject(ctx context.Context, key string, data []byte) error {
-	_, err := c.svc.PutObject(ctx, &s3.PutObjectInput{
-		Bucket: aws.String(c.bucket),
-		Key:    aws.String(key),
-		Body:   bytes.NewReader(data),
+// PutObjectIfMatch conditionally overwrites the object at key (an arbitrary
+// raw path, NOT a StoragePath), succeeding only if the object's current
+// ETag equals etag (S3's If-Match conditional-write semantics, also
+// supported by MinIO). Returns an *lfsb.Error (ErrorTypeConflict,
+// lfsb.ELEASE) if the ETag no longer matches. On success, returns the new
+// object's ETag.
+func (c *StorageClient) PutObjectIfMatch(ctx context.Context, key string, data []byte, etag string) (string, error) {
+	out, err := c.svc.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:  aws.String(c.bucket),
+		Key:     aws.String(key),
+		Body:    bytes.NewReader(data),
+		IfMatch: aws.String(etag),
 	})
-	return err
+	if err != nil {
+		if isPreconditionFailed(err) {
+			return "", lfsb.Errorf(lfsb.ErrorTypeConflict, lfsb.ELEASE, "object changed since last read: %s", key)
+		}
+		return "", err
+	}
+	return aws.ToString(out.ETag), nil
 }
 
-// DeleteObject removes the object at key (an arbitrary raw path, NOT a
-// StoragePath), if present; a no-op if it doesn't exist.
-func (c *StorageClient) DeleteObject(ctx context.Context, key string) error {
+// DeleteObjectIfMatch conditionally removes the object at key (an arbitrary
+// raw path, NOT a StoragePath): a no-op if the object is already gone OR its
+// current ETag no longer equals etag (someone else already replaced it --
+// nothing of "ours" left to remove).
+//
+// CAVEAT: unlike PutObjectIfMatch/PutIfAbsent (which real AWS S3 and
+// current MinIO both enforce -- see store/s3/lease_integration_test.go),
+// not every S3-compatible backend enforces If-Match on DeleteObject; some
+// silently delete unconditionally instead of returning 412. On such a
+// backend this degrades to the pre-fix "benign churn" (a wrongly-deleted
+// lease simply re-creates via the always-enforced PutIfAbsent) rather than
+// a correctness issue, since nothing destructive to actual backup data
+// hangs off this primitive -- it is only ever used to release the
+// singleton lease object itself.
+func (c *StorageClient) DeleteObjectIfMatch(ctx context.Context, key string, etag string) error {
 	_, err := c.svc.DeleteObject(ctx, &s3.DeleteObjectInput{
-		Bucket: aws.String(c.bucket),
-		Key:    aws.String(key),
+		Bucket:  aws.String(c.bucket),
+		Key:     aws.String(key),
+		IfMatch: aws.String(etag),
 	})
-	if err != nil && !errors.Is(mapNotFound(err), os.ErrNotExist) {
+	if err != nil && !errors.Is(mapNotFound(err), os.ErrNotExist) && !isPreconditionFailed(err) {
 		return err
 	}
 	return nil

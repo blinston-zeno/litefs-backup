@@ -137,6 +137,16 @@ type Store struct {
 	leaseCancel   context.CancelFunc
 	leaseWG       sync.WaitGroup
 
+	// compactionCancel/compactionWG (G-11) track the per-level and snapshot
+	// monitorCompactionLevel goroutines started by Open. Close cancels
+	// compactionCancel and Wait()s on compactionWG BEFORE releasing the
+	// bucket lease (stopBucketLease) and closing the sqlite handle, so an
+	// in-flight ProcessCompaction can never call checkLease after the
+	// lease's heartbeat has already stopped, nor run against a closed
+	// *sql.DB.
+	compactionCancel context.CancelFunc
+	compactionWG     sync.WaitGroup
+
 	RemoteClient StorageClient
 
 	Levels CompactionLevels
@@ -238,6 +248,12 @@ func (s *Store) Open(ctx context.Context) error {
 	}
 
 	if s.CompactionEnabled {
+		// G-11: derive a Store-owned cancelable context for the compaction
+		// monitors so Close can stop them independently of whatever context
+		// the caller passed to Open (which it may never cancel itself).
+		compactionCtx, cancel := context.WithCancel(ctx)
+		s.compactionCancel = cancel
+
 		// Begin monitoring at each compaction level.
 		for _, lvl := range s.Levels {
 			lvl := lvl
@@ -245,19 +261,22 @@ func (s *Store) Open(ctx context.Context) error {
 				continue
 			}
 
-			// XXX: wait groups.
+			s.compactionWG.Add(1)
 			go (func() error {
 				defer sentry.Recover()
+				defer s.compactionWG.Done()
 				slog.InfoContext(ctx, "monitoring compaction", slog.Int("level", lvl.Level), slog.Duration("interval", lvl.Interval), slog.Duration("retention", lvl.Retention))
-				s.monitorCompactionLevel(ctx, lvl.Level)
+				s.monitorCompactionLevel(compactionCtx, lvl.Level)
 				return nil
 			})()
 		}
 
 		// Monitor snapshot compactions.
+		s.compactionWG.Add(1)
 		go (func() error {
 			defer sentry.Recover()
-			s.monitorCompactionLevel(ctx, lfsb.CompactionLevelSnapshot)
+			defer s.compactionWG.Done()
+			s.monitorCompactionLevel(compactionCtx, lfsb.CompactionLevelSnapshot)
 			return nil
 		})()
 	}
@@ -295,6 +314,14 @@ func (s *Store) acquireSingletonLock() error {
 // to call even if Open was never called, or failed before acquiring them.
 func (s *Store) Close() error {
 	var err error
+
+	// G-11: drain any in-flight compaction-monitor goroutines BEFORE
+	// releasing the bucket lease or closing the sqlite handle they use (see
+	// the compactionCancel/compactionWG field doc).
+	if s.compactionCancel != nil {
+		s.compactionCancel()
+	}
+	s.compactionWG.Wait()
 
 	if lerr := s.stopBucketLease(); err == nil {
 		err = lerr

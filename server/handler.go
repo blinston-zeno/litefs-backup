@@ -212,11 +212,41 @@ func (s *Server) handlePostRestore(ctx context.Context, w http.ResponseWriter, r
 		return lfsb.Errorf(lfsb.ErrorTypeValidation, "EBADINPUT", "'txid' or 'timestamp' required")
 	}
 
+	// G-18: resolve the target's timestamp up front (before actually
+	// restoring) so the response can report it alongside the TXID -- an
+	// operator restoring by (necessarily coarser) timestamp is otherwise
+	// never told which exact point the request landed on, and a txid
+	// restore's timestamp was not reported at all.
+	var targetTimestamp time.Time
 	if !timestamp.IsZero() {
-		txID, err = s.store.FindTXIDByTimestamp(ctx, cluster, name, timestamp)
-		if err != nil {
-			return err
+		// Mirrors GET /db/restore/check's timestamp branch: resolve via
+		// remote storage and take the Metadata timestamp of the resolved
+		// file, which is the file's ACTUAL timestamp, not necessarily the
+		// requested one (timestamp restore lands on the nearest boundary at
+		// or before it).
+		path, ferr := s.store.FindStoragePathByTimestamp(ctx, cluster, name, timestamp)
+		if ferr != nil {
+			return ferr
 		}
+		if path.IsZero() {
+			return lfsb.ErrTxNotAvailable
+		}
+		txID = path.MaxTXID
+
+		md, merr := s.store.RemoteClient.Metadata(ctx, path)
+		if merr != nil {
+			return merr
+		}
+		targetTimestamp = md.Timestamp
+	} else {
+		// Mirrors GET /db/restore/check's txid branch (local-first
+		// resolution; F-21) so the reported timestamp is consistent with
+		// what the dry-run check would certify for the same txid.
+		_, ts, rerr := s.store.FindRestoreTargetByTXID(ctx, cluster, name, txID)
+		if rerr != nil {
+			return rerr
+		}
+		targetTimestamp = ts
 	}
 
 	newTX, err = s.store.RestoreToTx(ctx, cluster, name, txID)
@@ -224,11 +254,12 @@ func (s *Server) handlePostRestore(ctx context.Context, w http.ResponseWriter, r
 		return err
 	}
 
-	return httputil.RenderResponse(w, postRestoreResponse{TXID: newTX})
+	return httputil.RenderResponse(w, postRestoreResponse{TXID: newTX, Timestamp: targetTimestamp})
 }
 
 type postRestoreResponse struct {
-	TXID ltx.TXID `json:"txID"`
+	TXID      ltx.TXID  `json:"txID"`
+	Timestamp time.Time `json:"timestamp"`
 }
 
 func (s *Server) handlePostUpload(ctx context.Context, w http.ResponseWriter, r *http.Request) error {

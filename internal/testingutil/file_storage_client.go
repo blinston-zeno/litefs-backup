@@ -2,6 +2,8 @@ package testingutil
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"io/fs"
 	"os"
@@ -290,62 +292,108 @@ func (c *FileStorageClient) Iterator(ctx context.Context, cluster, database stri
 	return store.NewStoragePathSliceIterator(a), nil
 }
 
+// etagOf returns a content-addressed stand-in for an S3 ETag: a hex SHA-256
+// digest of data. Sufficient for CAS (compare-and-swap) purposes in tests --
+// distinct writers always produce distinct content here since the lease
+// document embeds a random owner_id -- without needing a real object store's
+// notion of object version.
+func etagOf(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
 // PutIfAbsent atomically creates an object at key with the given contents,
 // succeeding only if no object currently exists there yet (os.O_EXCL).
 // Returns an *lfsb.Error (ErrorTypeConflict, lfsb.ELEASE) if key already
 // exists. key is an arbitrary raw path (e.g. the singleton lease key), NOT a
-// StoragePath.
-func (c *FileStorageClient) PutIfAbsent(ctx context.Context, key string, data []byte) error {
+// StoragePath. On success, returns the new object's ETag.
+func (c *FileStorageClient) PutIfAbsent(ctx context.Context, key string, data []byte) (string, error) {
 	filename := filepath.Join(c.dir, filepath.FromSlash(key))
 	if err := os.MkdirAll(filepath.Dir(filename), 0o777); err != nil {
-		return err
+		return "", err
 	}
 
 	f, err := os.OpenFile(filename, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		if os.IsExist(err) {
-			return lfsb.Errorf(lfsb.ErrorTypeConflict, lfsb.ELEASE, "object already exists: %s", key)
+			return "", lfsb.Errorf(lfsb.ErrorTypeConflict, lfsb.ELEASE, "object already exists: %s", key)
 		}
-		return err
+		return "", err
 	}
 	defer func() { _ = f.Close() }()
 
 	if _, err := f.Write(data); err != nil {
-		return err
+		return "", err
 	}
-	return f.Sync()
+	if err := f.Sync(); err != nil {
+		return "", err
+	}
+	return etagOf(data), nil
 }
 
-// GetObject reads the raw bytes of the object at key (an arbitrary raw path,
-// NOT a StoragePath). Returns os.ErrNotExist if key doesn't exist.
-func (c *FileStorageClient) GetObject(ctx context.Context, key string) ([]byte, error) {
+// GetObjectWithETag reads the raw bytes of the object at key (an arbitrary
+// raw path, NOT a StoragePath) along with its ETag. Returns os.ErrNotExist
+// if key doesn't exist.
+func (c *FileStorageClient) GetObjectWithETag(ctx context.Context, key string) ([]byte, string, error) {
 	filename := filepath.Join(c.dir, filepath.FromSlash(key))
 	b, err := os.ReadFile(filename)
 	if os.IsNotExist(err) {
-		return nil, os.ErrNotExist
+		return nil, "", os.ErrNotExist
+	} else if err != nil {
+		return nil, "", err
 	}
-	return b, err
+	return b, etagOf(b), nil
 }
 
-// PutObject unconditionally creates or overwrites the object at key (an
-// arbitrary raw path, NOT a StoragePath).
-func (c *FileStorageClient) PutObject(ctx context.Context, key string, data []byte) error {
+// PutObjectIfMatch conditionally overwrites the object at key (an arbitrary
+// raw path, NOT a StoragePath), succeeding only if the object's current
+// contents hash to etag. Returns an *lfsb.Error (ErrorTypeConflict,
+// lfsb.ELEASE) if the object is missing or its ETag no longer matches. On
+// success, returns the new object's ETag.
+func (c *FileStorageClient) PutObjectIfMatch(ctx context.Context, key string, data []byte, etag string) (string, error) {
 	filename := filepath.Join(c.dir, filepath.FromSlash(key))
-	if err := os.MkdirAll(filepath.Dir(filename), 0o777); err != nil {
-		return err
+
+	cur, err := os.ReadFile(filename)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", lfsb.Errorf(lfsb.ErrorTypeConflict, lfsb.ELEASE, "object does not exist: %s", key)
+		}
+		return "", err
+	}
+	if etagOf(cur) != etag {
+		return "", lfsb.Errorf(lfsb.ErrorTypeConflict, lfsb.ELEASE, "object changed since last read: %s", key)
 	}
 
+	if err := os.MkdirAll(filepath.Dir(filename), 0o777); err != nil {
+		return "", err
+	}
 	tempFilename := filename + ".tmp"
 	if err := os.WriteFile(tempFilename, data, 0o644); err != nil {
-		return err
+		return "", err
 	}
-	return os.Rename(tempFilename, filename)
+	if err := os.Rename(tempFilename, filename); err != nil {
+		return "", err
+	}
+	return etagOf(data), nil
 }
 
-// DeleteObject removes the object at key (an arbitrary raw path, NOT a
-// StoragePath), if present; a no-op if it doesn't exist.
-func (c *FileStorageClient) DeleteObject(ctx context.Context, key string) error {
+// DeleteObjectIfMatch conditionally removes the object at key (an arbitrary
+// raw path, NOT a StoragePath): a no-op if the object is already gone OR its
+// current contents no longer hash to etag (someone else already replaced
+// it).
+func (c *FileStorageClient) DeleteObjectIfMatch(ctx context.Context, key string, etag string) error {
 	filename := filepath.Join(c.dir, filepath.FromSlash(key))
+
+	cur, err := os.ReadFile(filename)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if etagOf(cur) != etag {
+		return nil // replaced by a peer since last read; nothing of ours to remove
+	}
 	if err := os.Remove(filename); err != nil && !os.IsNotExist(err) {
 		return err
 	}

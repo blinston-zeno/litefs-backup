@@ -1203,12 +1203,18 @@ func TestPostRestore(t *testing.T) {
 		ts := newTestServer(t)
 		_, posByTXID := restoreFixture(t, ts)
 
-		newTX, err := ts.client(defaultCluster).Restore(context.Background(), defaultDB, url.Values{"txid": {"0000000000000002"}})
+		newTX, timestamp, err := ts.client(defaultCluster).RestoreWithTimestamp(context.Background(), defaultDB, url.Values{"txid": {"0000000000000002"}})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if got, want := newTX, ltx.TXID(5); got != want {
 			t.Fatalf("newTX=%s, want %s", got, want)
+		}
+		// [G-18] the resolved restore target's timestamp is returned
+		// alongside the TXID, matching what GET /db/restore/check reports
+		// for the same txid (see TestRestoreCheck/ByTXIDHappyPath).
+		if got, want := timestamp.UTC(), ts0.Add(10*time.Minute); !got.Equal(want) {
+			t.Fatalf("timestamp=%s, want %s", got, want)
 		}
 
 		m, err := ts.client(defaultCluster).PosMap(context.Background())
@@ -1243,12 +1249,19 @@ func TestPostRestore(t *testing.T) {
 		ts := newTestServer(t)
 		_, posByTXID := restoreFixture(t, ts)
 
-		newTX, err := ts.client(defaultCluster).Restore(context.Background(), defaultDB, url.Values{"timestamp": {"2000-01-01T00:12:00.000Z"}})
+		newTX, timestamp, err := ts.client(defaultCluster).RestoreWithTimestamp(context.Background(), defaultDB, url.Values{"timestamp": {"2000-01-01T00:12:00.000Z"}})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if got, want := newTX, ltx.TXID(5); got != want {
 			t.Fatalf("newTX=%s, want %s", got, want)
+		}
+		// [G-18] the resolved restore target's ACTUAL timestamp (the file's
+		// own metadata timestamp, ts0+10m) is returned, not the requested
+		// one (ts0+12m) -- a timestamp restore lands on the nearest boundary
+		// at or before the request.
+		if got, want := timestamp.UTC(), ts0.Add(10*time.Minute); !got.Equal(want) {
+			t.Fatalf("timestamp=%s, want %s", got, want)
 		}
 
 		resp, err := ts.client(defaultCluster).Snapshot(context.Background(), defaultDB, "")

@@ -159,6 +159,14 @@ func (c *Client) RestoreCheck(ctx context.Context, name string, q url.Values) (t
 // Restore calls POST /db/restore with the given query parameters (typically
 // "txid" or "timestamp") and returns the new TXID created by the restore.
 func (c *Client) Restore(ctx context.Context, name string, q url.Values) (ltx.TXID, error) {
+	txID, _, err := c.RestoreWithTimestamp(ctx, name, q)
+	return txID, err
+}
+
+// RestoreWithTimestamp is Restore, but also returns the resolved restore
+// target's timestamp (G-18) -- the point actually restored to, which for a
+// timestamp restore may be coarser than the requested timestamp.
+func (c *Client) RestoreWithTimestamp(ctx context.Context, name string, q url.Values) (ltx.TXID, time.Time, error) {
 	qq := url.Values{"db": {name}}
 	for k := range q {
 		qq.Set(k, q.Get(k))
@@ -166,22 +174,23 @@ func (c *Client) Restore(ctx context.Context, name string, q url.Values) (ltx.TX
 
 	req, err := c.newRequest(http.MethodPost, "/db/restore", qq, nil)
 	if err != nil {
-		return 0, err
+		return 0, time.Time{}, err
 	}
 
 	resp, err := c.doRequest(ctx, req)
 	if err != nil {
-		return 0, err
+		return 0, time.Time{}, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	var body struct {
-		TXID ltx.TXID `json:"txID"`
+		TXID      ltx.TXID  `json:"txID"`
+		Timestamp time.Time `json:"timestamp"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		return 0, err
+		return 0, time.Time{}, err
 	}
-	return body.TXID, nil
+	return body.TXID, body.Timestamp, nil
 }
 
 // Upload uploads a raw SQLite database to the backup service, returning the

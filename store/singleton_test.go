@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -427,6 +428,132 @@ func TestDefect_SecondServerFreshLocalState_CompactionLivelock(t *testing.T) {
 	assertLevelInvariants(t, b.RemoteClient, "bkt", "db", 13)
 }
 
+// TestDefect_D5ReseedCrashBeforeDelete_OverlappingL1Reconciled exercises
+// G-04: compactDBToL1's reseed (see TestDefect_SecondServerFreshLocalState_
+// CompactionLivelock for the D5 setup that triggers it) writes its
+// superseding L1 file BEFORE deleting the stale files it supersedes. A
+// crash/S3 failure between those two remote calls leaves BOTH present as
+// overlapping L1 ranges, and nothing on that path ever retries the cleanup
+// (the reseed condition no longer holds once the superset file exists).
+//
+// Fixed by reconcileOverlappingLevel (compaction.go), which
+// compactDBToLevel now runs defensively before selecting L1->L2 inputs:
+// L1->L2 compaction must still succeed (rather than feeding
+// ltx.NewCompactor overlapping inputs, wedging or corrupting the level),
+// and the storage-level invariants (non-overlapping, contiguous levels;
+// CalcSnapshotPlan) must hold afterward.
+func TestDefect_D5ReseedCrashBeforeDelete_OverlappingL1Reconciled(t *testing.T) {
+	sharedDir := t.TempDir()
+	ctx := context.Background()
+
+	a := newRawStore(t, sharedDir)
+	blobA := testingutil.NewStatefulBlob(1, 512)
+	for i := 0; i < 10; i++ {
+		if _, err := a.WriteTx(ctx, "bkt", "db", blobA.Extend(t, int64(i+1)*512), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	compactUpToLevel(t, a, "bkt", "db", 1)
+
+	for i := 10; i < 12; i++ {
+		if _, err := a.WriteTx(ctx, "bkt", "db", blobA.Extend(t, int64(i+1)*512), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var snap bytes.Buffer
+	if err := a.WriteSnapshotTo(ctx, "bkt", "db", 12, &snap); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// b bootstraps fresh against the same bucket (a real failover), backed
+	// by a FaultStorageClient so the reseed's stale-file cleanup delete can
+	// be made to fail exactly once, simulating a crash/S3 failure after the
+	// reseeded superset file is already durable but before its stale
+	// siblings are removed.
+	b := store.NewStore(&lfsb.Config{Path: filepath.Join(t.TempDir(), "data")})
+	b.CompactionEnabled = false
+	fc := &FaultStorageClient{Inner: NewFileStorageClient(sharedDir)}
+	b.RemoteClient = fc
+	b.Levels = []*store.CompactionLevel{
+		{Level: 0},
+		{Level: 1, Interval: 1 * time.Minute},
+		{Level: 2, Interval: 10 * time.Minute},
+		{Level: 3, Interval: 20 * time.Minute},
+	}
+	if err := b.Open(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	pos, err := b.WriteTx(ctx, "bkt", "db", bytes.NewReader(snap.Bytes()), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := pos.TXID, ltx.TXID(12); got != want {
+		t.Fatalf("bootstrap pos=%s, want %s", got, want)
+	}
+
+	var failed atomic.Bool
+	fc.DeleteFilesErr = func(paths []store.StoragePath) error {
+		if failed.Load() {
+			return nil
+		}
+		for _, p := range paths {
+			if p.Level != 1 {
+				return nil // not the reseed's stale-L1 cleanup; let it through
+			}
+		}
+		failed.Store(true)
+		return errors.New("simulated crash before delete")
+	}
+
+	// ProcessCompactions logs (rather than propagates) a per-request
+	// failure, so the fault's occurrence is asserted via failed, not via
+	// ProcessCompactions' return value.
+	if err := b.ProcessCompactions(ctx, 1); err != nil {
+		t.Fatalf("ProcessCompactions: %s", err)
+	}
+	if !failed.Load() {
+		t.Fatal("DeleteFilesErr hook never fired -- test setup didn't reproduce the D5 reseed cleanup path")
+	}
+
+	// Both the reseeded superset file AND the stale files it was meant to
+	// supersede are now present in L1 -- an overlapping range, exactly the
+	// D5/G-04 defect.
+	l1Paths, err := store.FindStoragePaths(ctx, fc, "bkt", "db", 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	overlap := false
+	for i := 1; i < len(l1Paths); i++ {
+		if l1Paths[i].MinTXID <= l1Paths[i-1].MaxTXID {
+			overlap = true
+			break
+		}
+	}
+	if !overlap {
+		t.Fatalf("test setup didn't leave overlapping L1 files (fix this test): %v", l1Paths)
+	}
+
+	// tx 13, continuing the same lineage as the transferred snapshot.
+	if _, err := b.WriteTx(ctx, "bkt", "db", blobA.Extend(t, 13*512), nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// [G-04] L1->L2 compaction must reconcile the overlap rather than
+	// erroring/wedging or feeding ltx.NewCompactor overlapping inputs.
+	b.WithTestTx(t, func(tx *sql.Tx) {
+		if _, err := b.CompactDBToLevel(ctx, tx, "bkt", "db", 2); err != nil && lfsb.ErrorCode(err) != lfsb.ENOCOMPACTION {
+			t.Fatalf("[G-04] L1->L2 compaction after crash-interrupted reseed: %s", err)
+		}
+	})
+
+	assertLevelInvariants(t, fc, "bkt", "db", 12)
+}
+
 // TestDefect_TwoStoresOneBucket_RetentionDeletesPeerFiles exercises D6: an
 // uncoordinated peer's retention horizon deleting files another instance's
 // restore plan still needs, because EnforceRemoteRetention (like WriteFile)
@@ -513,6 +640,63 @@ func TestDefect_TwoStoresOneBucket_RetentionDeletesPeerFiles(t *testing.T) {
 	dec := ltx.NewDecoder(bytes.NewReader(buf.Bytes()))
 	if err := dec.Verify(); err != nil {
 		t.Fatalf("[D6] a's remote snapshot does not verify: %s", err)
+	}
+}
+
+// TestDefect_TwoStoresOneBucket_DropDBRefusedWithoutLease exercises G-02:
+// DropDB/DeleteCluster reach sweepRemoteDB -> RemoteClient.DeleteFiles, a
+// destructive remote-write path that (unlike compaction/retention) had NO
+// lease check at all -- reachable in production via DELETE /db. A
+// non-holder must refuse with ELEASE rather than racing the true holder's
+// in-flight compaction, or leaving orphaned files for a "deleted" db behind
+// (D3's zero-orphan-files invariant is contingent on holding the lease).
+func TestDefect_TwoStoresOneBucket_DropDBRefusedWithoutLease(t *testing.T) {
+	sharedDir := t.TempDir()
+	ctx := context.Background()
+
+	a := newRawStore(t, sharedDir) // opens first -> wins the bucket lease
+	blob := testingutil.NewStatefulBlob(1, 512)
+	if _, err := a.WriteTx(ctx, "bkt", "db", blob.Extend(t, 512), nil); err != nil {
+		t.Fatal(err)
+	}
+	compactUpToLevel(t, a, "bkt", "db", 1)
+
+	// b, sharing the same bucket, never becomes a legitimate writer (a
+	// already holds the lease): its destructive DropDB/DeleteCluster calls
+	// must be refused outright rather than racing a's compaction or
+	// sweeping a's remote files out from under it.
+	b := newRawStore(t, sharedDir)
+	if _, err := b.WriteTx(ctx, "bkt", "otherdb", testingutil.NewStatefulBlob(2, 512).Extend(t, 512), nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := b.DropDB(ctx, "bkt", "db"); lfsb.ErrorCode(err) != lfsb.ELEASE {
+		t.Fatalf("[G-02] b.DropDB(a's db) without the bucket lease: err=%v, want ELEASE", err)
+	}
+	if err := b.DeleteCluster(ctx, "bkt"); lfsb.ErrorCode(err) != lfsb.ELEASE {
+		t.Fatalf("[G-02] b.DeleteCluster without the bucket lease: err=%v, want ELEASE", err)
+	}
+
+	// a's own lineage is completely undisturbed: still findable locally and
+	// fully restorable from the shared bucket.
+	if _, err := a.FindDBByName(ctx, "bkt", "db"); err != nil {
+		t.Fatalf("[G-02] a's db row was affected by b's refused DropDB: %s", err)
+	}
+	var buf bytes.Buffer
+	if err := a.WriteRemoteSnapshotTo(ctx, "bkt", "db", 1, &buf); err != nil {
+		t.Fatalf("[G-02] a cannot restore its own lineage after b's refused DropDB/DeleteCluster: %s", err)
+	}
+	dec := ltx.NewDecoder(bytes.NewReader(buf.Bytes()))
+	if err := dec.Verify(); err != nil {
+		t.Fatalf("[G-02] a's remote snapshot does not verify: %s", err)
+	}
+
+	// The lease holder's own DropDB, by contrast, proceeds normally.
+	if err := a.DropDB(ctx, "bkt", "db"); err != nil {
+		t.Fatalf("a.DropDB (lease holder): %s", err)
+	}
+	if _, err := a.FindDBByName(ctx, "bkt", "db"); !errors.Is(err, lfsb.ErrDatabaseNotFound) {
+		t.Fatalf("a's db still found after its own DropDB: err=%v, want ErrDatabaseNotFound", err)
 	}
 }
 

@@ -13,7 +13,17 @@ import (
 	"github.com/superfly/ltx"
 )
 
+// DeleteCluster hard deletes every database in cluster, both from the
+// sqlite metadata database and remote storage.
 func (s *Store) DeleteCluster(ctx context.Context, cluster string) error {
+	// G-02: DropDB (called below, per database) deletes remote files with
+	// no lease check of its own reachable here; check once up front too so
+	// a non-holder refuses the whole operation outright rather than getting
+	// partway through before DropDB's own check (added by G-02) catches it.
+	if _, err := s.checkLease(ctx); err != nil {
+		return err
+	}
+
 	dbs, err := s.FindDBsByCluster(ctx, cluster)
 	if err != nil {
 		return fmt.Errorf("find dbs: %w", err)
@@ -34,6 +44,17 @@ func (s *Store) DeleteCluster(ctx context.Context, cluster string) error {
 
 // DropDB hard deletes the database from the sqlite database and remote storage.
 func (s *Store) DropDB(ctx context.Context, cluster, database string) error {
+	// G-02: DropDB reaches sweepRemoteDB -> RemoteClient.DeleteFiles, a
+	// destructive remote-write path that (unlike compaction/retention) had
+	// no lease check at all -- reachable in production via DELETE /db. A
+	// non-holder must refuse with ELEASE rather than racing the true
+	// holder's in-flight compaction or leaving orphaned files for a
+	// "deleted" db behind (D3's zero-orphan-files invariant is contingent
+	// on holding the lease).
+	if _, err := s.checkLease(ctx); err != nil {
+		return err
+	}
+
 	if err := s.sweepRemoteDB(ctx, cluster, database); err != nil {
 		return err
 	}
@@ -73,6 +94,13 @@ func (s *Store) DropDB(ctx context.Context, cluster, database string) error {
 
 // sweepRemoteDB deletes all remote storage files for a database across every
 // compaction level (L1 through the snapshot level).
+//
+// G-02: checkLease is re-verified here too, defensively, immediately before
+// each level's DeleteFiles -- even though every current caller (DropDB)
+// already checks it on entry -- so this destructive remote-delete path
+// never fires for a non-holder regardless of how it's reached in the
+// future, and so a lease lost partway through a multi-level sweep still
+// aborts the remaining deletes.
 func (s *Store) sweepRemoteDB(ctx context.Context, cluster, database string) error {
 	for level := 1; level <= lfsb.CompactionLevelSnapshot; level++ {
 		paths, err := FindStoragePaths(ctx, s.RemoteClient, cluster, database, level, nil)
@@ -80,6 +108,10 @@ func (s *Store) sweepRemoteDB(ctx context.Context, cluster, database string) err
 			return err
 		} else if len(paths) == 0 {
 			continue
+		}
+
+		if _, err := s.checkLease(ctx); err != nil {
+			return err
 		}
 
 		slog.Info("deleting database remote storage files",
@@ -133,8 +165,10 @@ func (s *Store) EnforceL0Retention(ctx context.Context, tx *sql.Tx, db *DB, maxT
 func (s *Store) EnforceRemoteRetention(ctx context.Context, cluster, database string, level int, maxTXID ltx.TXID) error {
 	// D4/D6: same bucket-lease gate as CompactDBToLevel (which is the only
 	// in-repo caller of this method); re-checked here too as defense in
-	// depth for any direct caller.
-	if err := s.checkLease(ctx); err != nil {
+	// depth for any direct caller. The returned token fences the actual
+	// DeleteFiles call below (G-03).
+	token, err := s.checkLease(ctx)
+	if err != nil {
 		return err
 	}
 
@@ -188,6 +222,9 @@ func (s *Store) EnforceRemoteRetention(ctx context.Context, cluster, database st
 		return nil
 	}
 
+	if err := s.checkLeaseFence(ctx, token); err != nil { // G-03
+		return err
+	}
 	if err := s.RemoteClient.DeleteFiles(ctx, deletedPaths); err != nil {
 		return fmt.Errorf("delete files: %w", err)
 	}

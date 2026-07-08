@@ -52,28 +52,45 @@ type StorageClient interface {
 	// contents, succeeding ONLY if no object currently exists there yet
 	// (S3's If-None-Match: "*" conditional-create semantics, also supported
 	// by MinIO). Returns an *lfsb.Error (ErrorTypeConflict, ELEASE) if an
-	// object already exists at key.
+	// object already exists at key. On success, returns the ETag of the
+	// newly created object, usable as the `etag` argument to a later
+	// PutObjectIfMatch/DeleteObjectIfMatch call.
 	//
 	// key is an arbitrary raw path, NOT a StoragePath: it's used by the
 	// bucket-scoped singleton lease (see lease.go) to coordinate at most one
 	// *Store as the active writer against a shared bucket, entirely outside
 	// the cluster/database/level namespace the other methods on this
 	// interface address.
-	PutIfAbsent(ctx context.Context, key string, data []byte) error
+	PutIfAbsent(ctx context.Context, key string, data []byte) (etag string, err error)
 
-	// GetObject reads the raw bytes of the object at key (an arbitrary raw
-	// path, NOT a StoragePath). Returns os.ErrNotExist if key doesn't exist.
-	GetObject(ctx context.Context, key string) ([]byte, error)
+	// GetObjectWithETag reads the raw bytes of the object at key (an
+	// arbitrary raw path, NOT a StoragePath) along with an opaque ETag
+	// identifying this exact version of its contents. Returns os.ErrNotExist
+	// if key doesn't exist. The ETag is used by CAS (compare-and-swap)
+	// callers -- primarily the bucket-scoped singleton lease -- to detect
+	// whether the object has changed since it was last read.
+	GetObjectWithETag(ctx context.Context, key string) (data []byte, etag string, err error)
 
-	// PutObject unconditionally creates or overwrites the object at key (an
-	// arbitrary raw path, NOT a StoragePath). Used to renew or take over the
-	// singleton lease.
-	PutObject(ctx context.Context, key string, data []byte) error
+	// PutObjectIfMatch conditionally overwrites the object at key (an
+	// arbitrary raw path, NOT a StoragePath), succeeding only if the
+	// object's CURRENT ETag still equals etag (S3's If-Match
+	// conditional-write semantics, also supported by MinIO). Returns an
+	// *lfsb.Error (ErrorTypeConflict, ELEASE) if the ETag no longer
+	// matches -- someone else already wrote a newer version since it was
+	// read. On success, returns the ETag of the newly written object.
+	//
+	// Used to make singleton-lease renewal/takeover a genuine
+	// compare-and-swap instead of a last-writer-wins unconditional
+	// overwrite (see lease.go, G-01).
+	PutObjectIfMatch(ctx context.Context, key string, data []byte, etag string) (newETag string, err error)
 
-	// DeleteObject removes the object at key (an arbitrary raw path, NOT a
-	// StoragePath), if present; a no-op if it doesn't exist. Used to release
-	// the singleton lease on Close.
-	DeleteObject(ctx context.Context, key string) error
+	// DeleteObjectIfMatch conditionally removes the object at key (an
+	// arbitrary raw path, NOT a StoragePath). It is a no-op (nil error) if
+	// the object is already gone OR its current ETag no longer equals
+	// etag -- both cases mean there is nothing of "ours" left to remove.
+	// Used to release the singleton lease on Close without clobbering a
+	// peer that has since taken it over (see lease.go, G-13).
+	DeleteObjectIfMatch(ctx context.Context, key string, etag string) error
 }
 
 // CalcSnapshotPlan returns a list of storage paths to create a snapshot at the given TXID.

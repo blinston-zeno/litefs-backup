@@ -279,8 +279,15 @@ func TestStoreS3Faults(t *testing.T) {
 		if compactErr == nil || !errors.Is(compactErr, errInjected) {
 			t.Fatalf("expected error wrapping injected error, got %v", compactErr)
 		}
-		if got := compactErr.Error(); !contains(got, "level max transaction id") {
-			t.Fatalf("expected %q to contain %q", got, "level max transaction id")
+		// [G-04] compactDBToLevel now lists srcLevel a second time up front
+		// (reconcileOverlappingLevel, to self-heal a crash-interrupted D5
+		// reseed before reading the level's high-water mark), so the
+		// injected iterator failure now surfaces from that earlier listing
+		// rather than from StorageTXIDRange's "level max transaction id".
+		// Either way it's the same injected error, just labeled at the
+		// point it's actually first hit.
+		if got := compactErr.Error(); !contains(got, "reconcile overlapping level") {
+			t.Fatalf("expected %q to contain %q", got, "reconcile overlapping level")
 		}
 	})
 

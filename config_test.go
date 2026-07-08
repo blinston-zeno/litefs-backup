@@ -22,9 +22,10 @@ func clearLfsbEnv(t *testing.T) {
 }
 
 // TestConfigFromEnv pins ConfigFromEnv's current (mostly-undocumented)
-// behavior: six env vars read, three required (blank == unset; AWS_REGION
-// validated but not stored - see C12/TestConfigFromEnv_RequiresRegion), no
-// trimming/validation of any other value, and a fixed validation order.
+// behavior: six env vars read, two required (blank == unset; AWS_REGION is
+// read by the SDK directly and deliberately NOT validated here - see G-08/
+// TestConfigFromEnv_RegionNotValidated), no trimming/validation of any other
+// value, and a fixed validation order.
 func TestConfigFromEnv(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
@@ -96,15 +97,22 @@ func TestConfigFromEnv(t *testing.T) {
 			wantErr: lfsb.Errorf(lfsb.ErrorTypeValidation, "EINVALIDCONFIG", "BUCKET_NAME must be set"),
 		},
 		{
-			// C12: AWS_REGION is validated at config time, after
-			// LFSB_DATA_PATH/BUCKET_NAME (see BothMissing_DataPathWinsOrder
-			// for that ordering pin) but before anything else is read.
+			// G-08: AWS_REGION is deliberately NOT validated by ConfigFromEnv
+			// -- a missing region is fine at config time (it may come from
+			// IMDS/shared-config when the S3 client actually opens; see
+			// TestConfigFromEnv_RegionNotValidated and
+			// store/s3.TestStorageClient_Open_FailsFastWithoutRegion for the
+			// single fail-fast point).
 			name: "MissingRegion",
 			env: map[string]string{
 				"LFSB_DATA_PATH": "/tmp/lfsb",
 				"BUCKET_NAME":    "b",
 			},
-			wantErr: lfsb.Errorf(lfsb.ErrorTypeValidation, "EINVALIDCONFIG", "AWS_REGION must be set"),
+			want: &lfsb.Config{
+				Path:     "/tmp/lfsb",
+				Address:  ":2200",
+				S3Bucket: "b",
+			},
 		},
 		{
 			// Pins the short-circuit validation order: LFSB_DATA_PATH is
@@ -213,28 +221,31 @@ func TestConfigFromEnv(t *testing.T) {
 	}
 }
 
-// TestConfigFromEnv_RequiresRegion pins the C12 fix.
+// TestConfigFromEnv_RegionNotValidated pins the G-08 fix.
 //
-// FIXED (C12): the README documents AWS_REGION as "required" (README.md:199)
-// and ConfigFromEnv now reads and validates it - a missing region is caught
-// at config/startup time instead of surfacing later as a runtime
-// "MissingRegion" failure on the first S3 request. Kept unguarded as a
-// permanent regression guard.
-func TestConfigFromEnv_RequiresRegion(t *testing.T) {
+// FIXED (G-08): config.go previously hard-required the AWS_REGION env var
+// and boot-failed without it (added for C12), but README/DEPLOYMENT.md
+// document it as optional when running on EC2 with a region-bearing IMDS
+// (or an equivalent shared-config/instance-role source) -- an operator
+// relying on that documented path got an immediate EINVALIDCONFIG.
+// ConfigFromEnv now succeeds regardless of AWS_REGION; store/s3.go's
+// Open() is the single fail-fast point instead (see
+// TestStorageClient_Open_FailsFastWithoutRegion), checking the SDK's
+// fully-resolved region (env, shared config, AND IMDS) rather than just the
+// one env var. Kept unguarded as a permanent regression guard against
+// reintroducing the env-only precheck.
+func TestConfigFromEnv_RegionNotValidated(t *testing.T) {
 	clearLfsbEnv(t)
 	t.Setenv("LFSB_DATA_PATH", "/tmp/lfsb")
 	t.Setenv("BUCKET_NAME", "b")
 	t.Setenv("AWS_REGION", "")
 
-	_, err := lfsb.ConfigFromEnv()
-	if err == nil {
-		t.Fatal("expected error when AWS_REGION is unset, got nil")
+	got, err := lfsb.ConfigFromEnv()
+	if err != nil {
+		t.Fatalf("unexpected error with AWS_REGION unset: %v", err)
 	}
-	if code := lfsb.ErrorCode(err); code != "EINVALIDCONFIG" {
-		t.Fatalf("ErrorCode=%q, want EINVALIDCONFIG", code)
-	}
-	if got := err.Error(); !strings.Contains(strings.ToUpper(got), "AWS_REGION") {
-		t.Fatalf("error %q does not mention AWS_REGION", got)
+	if got == nil {
+		t.Fatal("got nil config, want a valid one")
 	}
 }
 

@@ -46,6 +46,17 @@ type FaultStorageClient struct {
 
 	IteratorErr func(level int) error
 
+	// PutIfAbsentErr, GetObjectWithETagErr, PutObjectIfMatchErr, and
+	// DeleteObjectIfMatchErr (G-10), if non-nil, are returned INSTEAD of
+	// calling Inner's corresponding lease-primitive method -- letting lease
+	// fault-injection tests simulate a transient remote error (e.g. "S3
+	// blip") on any one of the bucket-scoped singleton lease's primitives
+	// (see store/lease.go) without depending on a real S3/MinIO backend.
+	PutIfAbsentErr         func(key string) error
+	GetObjectWithETagErr   func(key string) error
+	PutObjectIfMatchErr    func(key string) error
+	DeleteObjectIfMatchErr func(key string) error
+
 	mu         sync.Mutex
 	OpenCount  int
 	CloseCount int // incremented by wrapped ReadClosers; oracle for fd leaks
@@ -161,24 +172,45 @@ func (c *FaultStorageClient) Iterator(ctx context.Context, cluster, database str
 	return c.Inner.Iterator(ctx, cluster, database, level)
 }
 
-// PutIfAbsent, GetObject, PutObject, and DeleteObject (the bucket-scoped
-// singleton lease's primitives; see store/lease.go) pass straight through to
-// Inner -- no test in this suite injects lease-specific faults.
+// PutIfAbsent, GetObjectWithETag, PutObjectIfMatch, and DeleteObjectIfMatch
+// (the bucket-scoped singleton lease's primitives; see store/lease.go) pass
+// straight through to Inner unless the corresponding *Err hook is set
+// (G-10).
 
-func (c *FaultStorageClient) PutIfAbsent(ctx context.Context, key string, data []byte) error {
+func (c *FaultStorageClient) PutIfAbsent(ctx context.Context, key string, data []byte) (string, error) {
+	if c.PutIfAbsentErr != nil {
+		if err := c.PutIfAbsentErr(key); err != nil {
+			return "", err
+		}
+	}
 	return c.Inner.PutIfAbsent(ctx, key, data)
 }
 
-func (c *FaultStorageClient) GetObject(ctx context.Context, key string) ([]byte, error) {
-	return c.Inner.GetObject(ctx, key)
+func (c *FaultStorageClient) GetObjectWithETag(ctx context.Context, key string) ([]byte, string, error) {
+	if c.GetObjectWithETagErr != nil {
+		if err := c.GetObjectWithETagErr(key); err != nil {
+			return nil, "", err
+		}
+	}
+	return c.Inner.GetObjectWithETag(ctx, key)
 }
 
-func (c *FaultStorageClient) PutObject(ctx context.Context, key string, data []byte) error {
-	return c.Inner.PutObject(ctx, key, data)
+func (c *FaultStorageClient) PutObjectIfMatch(ctx context.Context, key string, data []byte, etag string) (string, error) {
+	if c.PutObjectIfMatchErr != nil {
+		if err := c.PutObjectIfMatchErr(key); err != nil {
+			return "", err
+		}
+	}
+	return c.Inner.PutObjectIfMatch(ctx, key, data, etag)
 }
 
-func (c *FaultStorageClient) DeleteObject(ctx context.Context, key string) error {
-	return c.Inner.DeleteObject(ctx, key)
+func (c *FaultStorageClient) DeleteObjectIfMatch(ctx context.Context, key string, etag string) error {
+	if c.DeleteObjectIfMatchErr != nil {
+		if err := c.DeleteObjectIfMatchErr(key); err != nil {
+			return err
+		}
+	}
+	return c.Inner.DeleteObjectIfMatch(ctx, key, etag)
 }
 
 // countingReadCloser increments FaultStorageClient.CloseCount on Close, so

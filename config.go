@@ -62,16 +62,17 @@ func ConfigFromEnv() (*Config, error) {
 		return nil, Errorf(ErrorTypeValidation, "EINVALIDCONFIG", "BUCKET_NAME must be set")
 	}
 
-	// AWS_REGION is documented as required (README.md) and is consumed
+	// G-08: AWS_REGION is intentionally NOT validated here. It's consumed
 	// directly by the AWS SDK's session/config resolution when the S3
-	// client opens - Config itself has no need to store it. Validate its
-	// presence here so a missing region fails fast at boot instead of
-	// surfacing minutes later as a "MissingRegion" error on the first S3
-	// request from a background compaction goroutine (C12).
-	if os.Getenv("AWS_REGION") == "" {
-		return nil, Errorf(ErrorTypeValidation, "EINVALIDCONFIG", "AWS_REGION must be set")
-	}
-
+	// client opens - Config itself has no need to store it. README/
+	// DEPLOYMENT.md document it as required UNLESS running on EC2 with a
+	// region-bearing IMDS (or an equivalent shared-config/instance-role
+	// source), so an env-only precheck here would boot-fail a deployment
+	// that's actually configured exactly as documented. store/s3.go's
+	// Open() is the single fail-fast point instead: it checks the SDK's
+	// fully-resolved cfg.Region (env, shared config, AND IMDS) after
+	// LoadDefaultConfig, so a truly unresolvable region still fails fast at
+	// boot -- just not before IMDS/shared-config get a chance to supply it.
 	c.S3Endpoint = os.Getenv("AWS_ENDPOINT_URL_S3")
 
 	c.SentryDSN = os.Getenv("SENTRY_DSN")

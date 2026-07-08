@@ -81,6 +81,22 @@ jobs:
       - name: go vet
         run: go vet ./...
 
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build-only Docker image (linux/arm64)
+        # Validates the multi-stage image on every PR/push (not just at
+        # release-tag time): the static-link assertion loop, non-root uid
+        # 10001, ca-certificates, and the arm64-native ltx build all run
+        # here. push:false -- no registry credentials needed on this lane.
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          platforms: linux/arm64
+          build-args: LFSB_VERSION=ci-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
       - name: Build binaries
         run: |
           mkdir -p bin

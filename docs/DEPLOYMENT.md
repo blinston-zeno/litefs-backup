@@ -2,9 +2,8 @@
 
 This guide describes how to run the **singleton** `lfsb-server` on a dedicated EC2
 Debian Bookworm arm64 host and wire the existing production LiteFS cluster to it for
-continuous backup. It is grounded in the real topology recorded in
-[`recon/current-setup.md`](../recon/current-setup.md): five static-lease LiteFS instances
-(`litefs@<service>.service`), IP-based primary election, mounts under
+continuous backup. It is grounded in the real production topology: five static-lease
+LiteFS instances (`litefs@<service>.service`), IP-based primary election, mounts under
 `/mnt/litefs/<service>/{ro,rw}`, config at `/etc/litefs/litefs.yml` plus a per-service
 `/etc/litefs/<service>.env`. Backup is **not** wired today; this is a net-new addition.
 

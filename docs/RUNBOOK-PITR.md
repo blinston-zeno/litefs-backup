@@ -109,8 +109,9 @@ need care:
   `lfsb delete <db>`. Only then is the deletion durable. (This is finding E14a: delete-then-live-
   primary resurrection.)
 
-Determine the current primary by IP (see `recon/current-setup.md`: `LITEFS_LEADER_IP` per
-service; the host whose IMDS IP matches is primary — currently `172.31.31.11`).
+Determine the current primary by IP: each service's `litefs@<service>.service` is configured
+with `LITEFS_LEADER_IP`, and the host whose IMDS IP matches that value is primary — currently
+`172.31.31.11`.
 
 ---
 

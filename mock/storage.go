@@ -3,6 +3,7 @@ package mock
 import (
 	"context"
 	"io"
+	"os"
 
 	"github.com/stephen/litefs-backup/store"
 )
@@ -10,16 +11,20 @@ import (
 var _ store.StorageClient = (*StorageClient)(nil)
 
 type StorageClient struct {
-	CloseFunc       func() error
-	OrgIDsFunc      func(ctx context.Context) ([]int, error)
-	ClustersFunc    func(ctx context.Context) ([]string, error)
-	DatabasesFunc   func(ctx context.Context, cluster string) ([]string, error)
-	LevelsFunc      func(ctx context.Context, cluster, database string) ([]int, error)
-	MetadataFunc    func(ctx context.Context, path store.StoragePath) (store.StorageMetadata, error)
-	OpenFileFunc    func(ctx context.Context, path store.StoragePath) (io.ReadCloser, error)
-	WriteFileFunc   func(ctx context.Context, path store.StoragePath, r io.Reader) error
-	DeleteFilesFunc func(ctx context.Context, paths []store.StoragePath) error
-	IteratorFunc    func(ctx context.Context, cluster, database string, level int) (store.StoragePathIterator, error)
+	CloseFunc               func() error
+	OrgIDsFunc              func(ctx context.Context) ([]int, error)
+	ClustersFunc            func(ctx context.Context) ([]string, error)
+	DatabasesFunc           func(ctx context.Context, cluster string) ([]string, error)
+	LevelsFunc              func(ctx context.Context, cluster, database string) ([]int, error)
+	MetadataFunc            func(ctx context.Context, path store.StoragePath) (store.StorageMetadata, error)
+	OpenFileFunc            func(ctx context.Context, path store.StoragePath) (io.ReadCloser, error)
+	WriteFileFunc           func(ctx context.Context, path store.StoragePath, r io.Reader) error
+	DeleteFilesFunc         func(ctx context.Context, paths []store.StoragePath) error
+	IteratorFunc            func(ctx context.Context, cluster, database string, level int) (store.StoragePathIterator, error)
+	PutIfAbsentFunc         func(ctx context.Context, key string, data []byte) (string, error)
+	GetObjectWithETagFunc   func(ctx context.Context, key string) ([]byte, string, error)
+	PutObjectIfMatchFunc    func(ctx context.Context, key string, data []byte, etag string) (string, error)
+	DeleteObjectIfMatchFunc func(ctx context.Context, key string, etag string) error
 }
 
 func (c *StorageClient) Close() error {
@@ -60,4 +65,39 @@ func (c *StorageClient) DeleteFiles(ctx context.Context, paths []store.StoragePa
 
 func (c *StorageClient) Iterator(ctx context.Context, cluster, database string, level int) (store.StoragePathIterator, error) {
 	return c.IteratorFunc(ctx, cluster, database, level)
+}
+
+// PutIfAbsent, GetObjectWithETag, PutObjectIfMatch, and DeleteObjectIfMatch
+// default to a trivial "always succeeds, nothing stored" implementation
+// when their Func field is left unset -- most callers of this mock only
+// care about the LTX StoragePath-based methods above and don't set up
+// lease-specific expectations; defaulting to success keeps them from having
+// to.
+
+func (c *StorageClient) PutIfAbsent(ctx context.Context, key string, data []byte) (string, error) {
+	if c.PutIfAbsentFunc == nil {
+		return "", nil
+	}
+	return c.PutIfAbsentFunc(ctx, key, data)
+}
+
+func (c *StorageClient) GetObjectWithETag(ctx context.Context, key string) ([]byte, string, error) {
+	if c.GetObjectWithETagFunc == nil {
+		return nil, "", os.ErrNotExist
+	}
+	return c.GetObjectWithETagFunc(ctx, key)
+}
+
+func (c *StorageClient) PutObjectIfMatch(ctx context.Context, key string, data []byte, etag string) (string, error) {
+	if c.PutObjectIfMatchFunc == nil {
+		return "", nil
+	}
+	return c.PutObjectIfMatchFunc(ctx, key, data, etag)
+}
+
+func (c *StorageClient) DeleteObjectIfMatch(ctx context.Context, key string, etag string) error {
+	if c.DeleteObjectIfMatchFunc == nil {
+		return nil
+	}
+	return c.DeleteObjectIfMatchFunc(ctx, key, etag)
 }

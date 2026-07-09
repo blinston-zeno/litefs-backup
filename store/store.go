@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,6 +14,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -43,11 +46,25 @@ const (
 type WriteTxOptions struct {
 	AppendSnapshot bool
 	Timestamp      time.Time
-}
 
-type WriteTxPage struct {
-	Pgno uint32
-	Data []byte
+	// ExpectedPriorPos, when set, fixes the position that an AppendSnapshot
+	// write is anchored to (its resulting min/max txid and pre-apply
+	// checksum are derived from *ExpectedPriorPos, not from a fresh read of
+	// the database's current position taken under the write lock here).
+	//
+	// RestoreToTx sets this to the position it observed before building the
+	// (potentially slow, e.g. remote-fetched) restore snapshot: without it, a
+	// write that commits in between would be silently spliced over -- the
+	// restore would re-anchor to whatever the current position happens to be
+	// at commit time and discard the intervening write with no conflict
+	// signal (D1). With it, the contiguity check below compares the fresh
+	// current position against this fixed expectation and surfaces a normal
+	// ltx.PosMismatchError/EPOSMISMATCH conflict if they differ.
+	//
+	// Left nil (e.g. by StoreDatabase, which has no "as of" position and
+	// always intends to append on top of whatever is current), the append
+	// keeps the prior dynamic-re-anchor behavior.
+	ExpectedPriorPos *ltx.Pos
 }
 
 func NewStore(config *lfsb.Config) *Store {
@@ -56,13 +73,20 @@ func NewStore(config *lfsb.Config) *Store {
 		path:              config.Path,
 		CompactionEnabled: true,
 		SnapshotInterval:  24 * time.Hour,
+		// CompactionLevels holds ONLY the non-snapshot levels (index must == Level;
+		// see CompactionLevels.Validate). The snapshot level (CompactionLevelSnapshot=9)
+		// is handled specially and must NOT appear here — including it made the default
+		// config fail Validate ("level out of order: 9, expected 4"), so lfsb-server
+		// could not start (F-01/DEF-8, introduced by 42fab81), and also broke MaxLevel()
+		// and the L3->snapshot chain. Snapshot retention (30d) is enforced separately
+		// via SnapshotRetention (see EnforceRemoteRetention wiring, F-05).
 		Levels: []*CompactionLevel{
 			{Level: 0, Retention: 1 * time.Hour},
 			{Level: 1, Interval: 10 * time.Second, Retention: 1 * time.Hour},
 			{Level: 2, Interval: 5 * time.Minute, Retention: 30 * 24 * time.Hour},
 			{Level: 3, Interval: 1 * time.Hour, Retention: 30 * 24 * time.Hour},
-			{Level: 9, Retention: 30 * 24 * time.Hour},
 		},
+		SnapshotRetention: 30 * 24 * time.Hour,
 		Now: func() time.Time {
 			return time.Now()
 		},
@@ -91,12 +115,45 @@ type Store struct {
 	db            *sql.DB
 	compactionMus [lfsb.CompactionLevelSnapshot + 1]sync.Mutex
 
+	// lockFile holds an exclusive, advisory flock on lockFilePath (acquired
+	// in Open, released in Close) that enforces the single-writer-per-data-path
+	// invariant lfsb requires (see F-04/D8).
+	lockFile *os.File
+
 	// path is the directory where we store our data.
 	path string
+
+	// --- bucket-scoped singleton lease (see lease.go; D4, D6) ---
+	//
+	// leaseOwnerID/leaseHostname identify this Store instance for the
+	// lifetime of one Open/Close cycle. leaseHeld caches the outcome of the
+	// most recent live check (checkLease, or the heartbeat) purely for
+	// introspection/Close's release decision -- it is never itself used to
+	// gate a write; checkLease always re-verifies live. leaseCancel/leaseWG
+	// govern the heartbeat goroutine started by startBucketLease.
+	leaseOwnerID  string
+	leaseHostname string
+	leaseHeld     atomic.Bool
+	leaseCancel   context.CancelFunc
+	leaseWG       sync.WaitGroup
+
+	// compactionCancel/compactionWG (G-11) track the per-level and snapshot
+	// monitorCompactionLevel goroutines started by Open. Close cancels
+	// compactionCancel and Wait()s on compactionWG BEFORE releasing the
+	// bucket lease (stopBucketLease) and closing the sqlite handle, so an
+	// in-flight ProcessCompaction can never call checkLease after the
+	// lease's heartbeat has already stopped, nor run against a closed
+	// *sql.DB.
+	compactionCancel context.CancelFunc
+	compactionWG     sync.WaitGroup
 
 	RemoteClient StorageClient
 
 	Levels CompactionLevels
+
+	// SnapshotRetention is the retention for the special snapshot level
+	// (CompactionLevelSnapshot), which is not part of the Levels slice.
+	SnapshotRetention time.Duration
 
 	Now func() time.Time
 
@@ -129,9 +186,31 @@ func (s *Store) Open(ctx context.Context) error {
 		return err
 	}
 
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
+	// Create the configured data directory itself (F-11: the sqlite
+	// metadata DB now lives INSIDE this directory, not its parent), so it
+	// lands on the durable mount the operator pointed LFSB_DATA_PATH at.
+	if err := os.MkdirAll(s.path, 0o755); err != nil {
 		return err
 	}
+
+	// Acquire an exclusive, non-blocking lock on this data path before
+	// touching anything else in it. lfsb must run as a singleton per data
+	// path/bucket (see README); without this, a second instance pointed at
+	// the same path would previously sail through the os.RemoveAll(TempDir())
+	// below and destroy the first instance's in-flight temp files, and could
+	// otherwise interleave writes against the same remote lineage (F-04/D8).
+	if err := s.acquireSingletonLock(); err != nil {
+		return err
+	}
+
+	// D4/D6: the flock above only protects THIS data path -- it doesn't stop
+	// a different data path sharing the SAME remote bucket from interleaving
+	// or clobbering writes. startBucketLease assigns this Store's lease
+	// identity (and, if background compactions are enabled, starts the
+	// renewal heartbeat); checkLease does the actual acquire-or-refuse check
+	// live, immediately before every remote compaction/retention write. See
+	// store/lease.go.
+	s.startBucketLease(ctx)
 
 	// Drop & recreate our "tmp" directory on the mount.
 	// We use space on the mount so we don't get our IO throttled.
@@ -141,7 +220,16 @@ func (s *Store) Open(ctx context.Context) error {
 		return err
 	}
 
-	path := filepath.Join(filepath.Dir(s.path), "server.db")
+	path := filepath.Join(s.path, "server.db")
+
+	// F-11 migration: pre-fix deployments had their sqlite metadata DB at
+	// filepath.Dir(Path)/server.db - OUTSIDE the durable LFSB_DATA_PATH
+	// mount. If we find one there (and nothing at the new location yet),
+	// move it in so upgrading an existing deployment doesn't strand its
+	// metadata outside the mount or silently start a fresh empty db.
+	if err := migrateLegacyServerDB(filepath.Join(filepath.Dir(s.path), "server.db"), path); err != nil {
+		return err
+	}
 
 	db, err := sql.Open("lfsb-sqlite", path)
 	if err != nil {
@@ -160,6 +248,12 @@ func (s *Store) Open(ctx context.Context) error {
 	}
 
 	if s.CompactionEnabled {
+		// G-11: derive a Store-owned cancelable context for the compaction
+		// monitors so Close can stop them independently of whatever context
+		// the caller passed to Open (which it may never cancel itself).
+		compactionCtx, cancel := context.WithCancel(ctx)
+		s.compactionCancel = cancel
+
 		// Begin monitoring at each compaction level.
 		for _, lvl := range s.Levels {
 			lvl := lvl
@@ -167,23 +261,113 @@ func (s *Store) Open(ctx context.Context) error {
 				continue
 			}
 
-			// XXX: wait groups.
+			s.compactionWG.Add(1)
 			go (func() error {
 				defer sentry.Recover()
+				defer s.compactionWG.Done()
 				slog.InfoContext(ctx, "monitoring compaction", slog.Int("level", lvl.Level), slog.Duration("interval", lvl.Interval), slog.Duration("retention", lvl.Retention))
-				s.monitorCompactionLevel(ctx, lvl.Level)
+				s.monitorCompactionLevel(compactionCtx, lvl.Level)
 				return nil
 			})()
 		}
 
 		// Monitor snapshot compactions.
+		s.compactionWG.Add(1)
 		go (func() error {
 			defer sentry.Recover()
-			s.monitorCompactionLevel(ctx, lfsb.CompactionLevelSnapshot)
+			defer s.compactionWG.Done()
+			s.monitorCompactionLevel(compactionCtx, lfsb.CompactionLevelSnapshot)
 			return nil
 		})()
 	}
 
+	return nil
+}
+
+// singletonLockFilename is the advisory lock file created inside a Store's
+// data path to enforce that at most one Store (and therefore at most one
+// lfsb-server process) can have that path open at a time.
+const singletonLockFilename = ".lfsb.lock"
+
+// acquireSingletonLock takes an exclusive, non-blocking flock on
+// <path>/.lfsb.lock, failing fast with a clear error if another Store (in
+// this process or another) already holds it. The lock is released by Close.
+func (s *Store) acquireSingletonLock() error {
+	f, err := os.OpenFile(filepath.Join(s.path, singletonLockFilename), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return fmt.Errorf("open singleton lock file: %w", err)
+	}
+
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return lfsb.Errorf(lfsb.ErrorTypeConflict, "ESINGLETON",
+			"data path %q is already locked by another lfsb-server instance; lfsb must run as a singleton per data path/bucket: %s", s.path, err)
+	}
+
+	s.lockFile = f
+	return nil
+}
+
+// Close releases resources acquired by Open, including the metadata sqlite
+// database handle, the bucket-scoped singleton lease (see lease.go), and the
+// exclusive singleton lock on Path() (see Open / acquireSingletonLock). Safe
+// to call even if Open was never called, or failed before acquiring them.
+func (s *Store) Close() error {
+	var err error
+
+	// G-11: drain any in-flight compaction-monitor goroutines BEFORE
+	// releasing the bucket lease or closing the sqlite handle they use (see
+	// the compactionCancel/compactionWG field doc).
+	if s.compactionCancel != nil {
+		s.compactionCancel()
+	}
+	s.compactionWG.Wait()
+
+	if lerr := s.stopBucketLease(); err == nil {
+		err = lerr
+	}
+
+	if s.db != nil {
+		err = s.db.Close()
+		s.db = nil
+	}
+
+	if s.lockFile != nil {
+		_ = syscall.Flock(int(s.lockFile.Fd()), syscall.LOCK_UN)
+		if cerr := s.lockFile.Close(); err == nil {
+			err = cerr
+		}
+		s.lockFile = nil
+	}
+
+	return err
+}
+
+// migrateLegacyServerDB moves a pre-F-11 metadata DB (and its WAL/SHM
+// sidecar files, since the db is opened in WAL mode) from oldPath to
+// newPath, best-effort. It is a no-op if newPath already exists (already
+// migrated, or a fresh install) or if oldPath does not exist.
+func migrateLegacyServerDB(oldPath, newPath string) error {
+	if oldPath == newPath {
+		return nil
+	}
+	if _, err := os.Stat(newPath); err == nil {
+		return nil // already at the new location
+	}
+	if _, err := os.Stat(oldPath); err != nil {
+		return nil // nothing to migrate
+	}
+
+	if err := os.Rename(oldPath, newPath); err != nil {
+		return fmt.Errorf("migrate legacy metadata db from %s to %s: %w", oldPath, newPath, err)
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if _, err := os.Stat(oldPath + suffix); err == nil {
+			if err := os.Rename(oldPath+suffix, newPath+suffix); err != nil {
+				return fmt.Errorf("migrate legacy metadata db sidecar %s: %w", oldPath+suffix, err)
+			}
+		}
+	}
 	return nil
 }
 
@@ -201,9 +385,37 @@ func (s *Store) WriteTx(ctx context.Context, cluster, database string, r io.Read
 		opt = &WriteTxOptions{}
 	}
 
+	// Reading the incoming LTX stream must finish BEFORE we take the sqlite
+	// write lock (BeginImmediate) below. insertPages now streams pages from
+	// this reader instead of pre-buffering the whole page set (F1/F2), but if
+	// that reader is a slow/stalled network client, decoding it under the write
+	// lock would pin the lock for the duration of the stall and block every
+	// other writer to this store
+	// (TestConcurrency_WriteTx_StalledClientDoesNotBlockOthers). A local
+	// *os.File (RestoreToTx and StoreDatabase pass one) cannot stall, so decode
+	// it directly. Any other reader (e.g. the POST /db/upload request body) is
+	// first spooled to a temp file with a small fixed-size io.Copy buffer —
+	// bounded memory, still no full page-set buffer (F1/F2) — then decoded from
+	// local disk, where reads can't stall on the client.
+	if _, ok := r.(*os.File); !ok {
+		spool, err := s.createTemp("writetx-*.ltx")
+		if err != nil {
+			return ltx.Pos{}, fmt.Errorf("create spool temp: %w", err)
+		}
+		defer func() { _ = os.Remove(spool.Name()) }()
+		defer func() { _ = spool.Close() }()
+		if _, err := io.Copy(spool, r); err != nil {
+			return ltx.Pos{}, fmt.Errorf("spool ltx: %w", err)
+		}
+		if _, err := spool.Seek(0, io.SeekStart); err != nil {
+			return ltx.Pos{}, fmt.Errorf("seek spool: %w", err)
+		}
+		r = spool
+	}
+
 	dec := ltx.NewDecoder(r)
 	if err := dec.DecodeHeader(); err != nil {
-		return ltx.Pos{}, fmt.Errorf("decode header: %w", err)
+		return ltx.Pos{}, lfsb.Errorf(lfsb.ErrorTypeValidation, "EBADLTX", "decode header: %s", err)
 	}
 	hdr := dec.Header()
 
@@ -216,29 +428,6 @@ func (s *Store) WriteTx(ctx context.Context, cluster, database string, r io.Read
 	if !opt.Timestamp.IsZero() {
 		timestamp = opt.Timestamp.UTC()
 	}
-
-	var pages []*WriteTxPage
-	for {
-		var h ltx.PageHeader
-		data := make([]byte, hdr.PageSize)
-		if err := dec.DecodePage(&h, data); err == io.EOF {
-			break
-		} else if err != nil {
-			return ltx.Pos{}, fmt.Errorf("decode page: %w", err)
-		}
-
-		pages = append(pages, &WriteTxPage{
-			Pgno: h.Pgno,
-			Data: data,
-		})
-	}
-
-	// Read trailer once we've finished with pages. We'll attach the post-apply
-	// checksum to indicate that this is the final write of the batch.
-	if err := dec.Close(); err != nil {
-		return ltx.Pos{}, fmt.Errorf("close ltx decoder: %w", err)
-	}
-	trailerPostApplyChecksum := dec.Trailer().PostApplyChecksum
 
 	tx, err := sqliteutil.BeginImmediate(s.db)
 	if err != nil {
@@ -266,11 +455,19 @@ func (s *Store) WriteTx(ctx context.Context, cluster, database string, r io.Read
 	preApplyChecksum := hdr.PreApplyChecksum
 
 	// If this is a restore or a replacement, update the header to be contiguous
-	// with the previous transaction.
+	// with the previous transaction. See WriteTxOptions.ExpectedPriorPos: when
+	// the caller supplied a fixed prior position, anchor to that instead of a
+	// fresh read of db's current position, so the contiguity check just below
+	// actually checks something (a concurrent write is a real conflict, not a
+	// silent re-anchor).
 	if opt.AppendSnapshot {
-		minTXID = db.TXID + 1
-		maxTXID = db.TXID + 1
-		preApplyChecksum = db.PostApplyChecksum
+		anchor := db.Pos()
+		if opt.ExpectedPriorPos != nil {
+			anchor = *opt.ExpectedPriorPos
+		}
+		minTXID = anchor.TXID + 1
+		maxTXID = anchor.TXID + 1
+		preApplyChecksum = anchor.PostApplyChecksum
 	}
 
 	// Verify that LTX file is contiguous.
@@ -303,11 +500,21 @@ func (s *Store) WriteTx(ctx context.Context, cluster, database string, r io.Read
 		return ltx.Pos{}, fmt.Errorf("create txn: %w", err)
 	}
 
-	// Inserting pages will return a rolling post apply checksum.
-	postApplyChecksum, err := insertPages(ctx, tx, db, txn, pages)
+	// Stream pages directly from the decoder into the database, inserting as
+	// we go rather than buffering the entire decoded page set in memory first
+	// (F1/F2: a multi-hundred-MB/GB LTX file used to require an equal amount
+	// of heap here). Returns a rolling post apply checksum.
+	postApplyChecksum, err := insertPages(ctx, tx, db, txn, dec)
 	if err != nil {
 		return ltx.Pos{}, fmt.Errorf("insert pages: %w", err)
 	}
+
+	// Read trailer once we've finished with pages. We'll attach the post-apply
+	// checksum to indicate that this is the final write of the batch.
+	if err := dec.Close(); err != nil {
+		return ltx.Pos{}, lfsb.Errorf(lfsb.ErrorTypeValidation, "EBADLTX", "close ltx decoder: %s", err)
+	}
+	trailerPostApplyChecksum := dec.Trailer().PostApplyChecksum
 
 	// Verify resulting checksum matches the incoming trailer's post-apply checksum.
 	if trailerPostApplyChecksum != postApplyChecksum {
@@ -423,7 +630,15 @@ func (s *Store) FindStoragePathByTimestamp(ctx context.Context, cluster, databas
 	for level := CompactionLevelRestoreTarget; s.Levels.IsValidLevel(level); level = s.Levels.NextLevel(level) {
 		paths, err := FindStoragePaths(ctx, s.RemoteClient, cluster, database, level, func(p StoragePath) (bool, error) {
 			md, err := s.RemoteClient.Metadata(ctx, p)
-			if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				// Path was concurrently removed (e.g. by retention) between
+				// the iterator listing it and us fetching its metadata.
+				// Retention always prunes the oldest files first, so a path
+				// that vanishes mid-scan is virtually certain to be at or
+				// before the target timestamp -- treat it as a match and
+				// keep scanning rather than aborting the whole lookup.
+				return true, nil
+			} else if err != nil {
 				return false, err
 			}
 			if !md.Timestamp.After(timestamp) {
@@ -449,20 +664,43 @@ func (s *Store) FindStoragePathByTimestamp(ctx context.Context, cluster, databas
 func (s *Store) RestoreToTx(ctx context.Context, cluster, database string, txID ltx.TXID) (ltx.TXID, error) {
 	logger := s.dbLogger(cluster, database)
 
-	// Read TXID + post-apply checksum from last LTX file.
+	// Read TXID + post-apply checksum from last LTX file. This read happens
+	// outside any write lock, so on its own it can be momentarily stale
+	// relative to a writer that is in the middle of committing: a txID that a
+	// concurrent writer commits microseconds after this read would otherwise
+	// spuriously look "not available" (D2). Give such an in-flight commit a
+	// brief, bounded window to land before giving up, rather than failing on
+	// a read that was simply taken a moment too early.
 	db, err := s.FindDBByName(ctx, cluster, database)
 	if err != nil {
 		return 0, err
 	}
 	pos := db.Pos()
 
-	if txID > pos.TXID {
-		logger.Debug("restore to non-existing pos requested",
-			slog.String("pos", pos.String()),
-			slog.String("tx", txID.String()),
-		)
-		return 0, lfsb.ErrTxNotAvailable
-	} else if txID == pos.TXID {
+	const (
+		availabilityRetryLimit    = 200
+		availabilityRetryInterval = 500 * time.Microsecond
+	)
+	for attempt := 0; txID > pos.TXID; attempt++ {
+		if attempt >= availabilityRetryLimit {
+			logger.Debug("restore to non-existing pos requested",
+				slog.String("pos", pos.String()),
+				slog.String("tx", txID.String()),
+			)
+			return 0, lfsb.ErrTxNotAvailable
+		}
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(availabilityRetryInterval):
+		}
+		if db, err = s.FindDBByName(ctx, cluster, database); err != nil {
+			return 0, err
+		}
+		pos = db.Pos()
+	}
+
+	if txID == pos.TXID {
 		logger.Debug("restore to last pos requested",
 			slog.String("pos", pos.String()),
 			slog.String("tx", txID.String()),
@@ -490,9 +728,19 @@ func (s *Store) RestoreToTx(ctx context.Context, cluster, database string, txID 
 		return 0, err
 	}
 
+	// pos was observed above, before the potentially slow snapshot fetch
+	// (which may hit remote storage). Pass it through as ExpectedPriorPos so
+	// WriteTx re-validates it under the write lock, immediately before
+	// appending: a write that committed while the snapshot was being built
+	// now surfaces as a normal ltx.PosMismatchError/EPOSMISMATCH conflict
+	// instead of being silently discarded by re-anchoring on top of it (D1).
+	// The caller is expected to retry the restore (against a fresh position)
+	// on that error, exactly as it would for any other optimistic-concurrency
+	// write conflict.
 	newPos, err := s.WriteTx(ctx, cluster, database, f, &WriteTxOptions{
-		AppendSnapshot: true,
-		Timestamp:      s.Now(),
+		AppendSnapshot:   true,
+		Timestamp:        s.Now(),
+		ExpectedPriorPos: &pos,
 	})
 	if err != nil {
 		return 0, err
@@ -501,6 +749,49 @@ func (s *Store) RestoreToTx(ctx context.Context, cluster, database string, txID 
 	logger.Info("database restored", slog.Any("to", txID), slog.Any("newPos", newPos))
 
 	return newPos.TXID, nil
+}
+
+// FindRestoreTargetByTXID resolves the restore target for a txid restore using
+// the same local-first order as POST /db/restore (RestoreToTx -> WriteSnapshotTo):
+// an exact local txn in the L0 window is preferred, and only when the txid is
+// not held locally does it consult the remote compaction plan (which, per the
+// exact-landing rule in CalcSnapshotPlan, must land exactly on txID). It returns
+// the resolved TXID and its timestamp so the dry-run GET /db/restore/check never
+// 404s a txid the real restore would serve from local storage (F-21).
+func (s *Store) FindRestoreTargetByTXID(ctx context.Context, cluster, database string, txID ltx.TXID) (ltx.TXID, time.Time, error) {
+	// Local-first: does the local store hold an exact snapshot for txID? This
+	// mirrors WriteLocalSnapshotTo, the first thing RestoreToTx consults.
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	db, err := findDBByName(ctx, tx, cluster, database)
+	if err != nil {
+		_ = tx.Rollback()
+		return 0, time.Time{}, err
+	}
+	txn, txnErr := findTxnByMaxTXID(ctx, tx, db.ID, txID)
+	_ = tx.Rollback()
+	if txnErr == nil {
+		return txn.MaxTXID, txn.Timestamp, nil
+	}
+	if lfsb.ErrorCode(txnErr) != "ENOTXID" {
+		return 0, time.Time{}, txnErr
+	}
+
+	// Fall back to the remote compaction plan. CalcSnapshotPlan enforces the
+	// exact-landing rule (F-02), so this surfaces ENOTXID rather than resolving
+	// to a coarser, older boundary.
+	paths, err := CalcSnapshotPlan(ctx, s.RemoteClient, cluster, database, txID)
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	path := paths[len(paths)-1]
+	md, err := s.RemoteClient.Metadata(ctx, path)
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	return path.MaxTXID, md.Timestamp, nil
 }
 
 // StoreDatabase stores a SQLite database read from rd as a single LTX file on
@@ -534,7 +825,9 @@ func (s *Store) StoreDatabase(ctx context.Context, cluster, database string, sou
 	data := make([]byte, hdr.pageSize)
 	var postApplyChecksum ltx.Checksum
 	for pgno := uint32(1); pgno <= hdr.pageN; pgno++ {
-		if _, err := io.ReadFull(source, data); err != nil {
+		if _, err := io.ReadFull(source, data); err == io.ErrUnexpectedEOF || err == io.EOF {
+			return ltx.Pos{}, lfsb.Errorf(lfsb.ErrorTypeUnprocessable, "EBADHEADER", "truncated database body: read page %d: %s", pgno, err)
+		} else if err != nil {
 			return ltx.Pos{}, fmt.Errorf("read page %d: %w", pgno, err)
 		}
 
@@ -581,7 +874,7 @@ type sqliteDatabaseHeader struct {
 
 func readSQLiteDatabaseHeader(rd io.Reader) (ord io.Reader, hdr sqliteDatabaseHeader, err error) {
 	b := make([]byte, SQLITE_DATABASE_HEADER_SIZE)
-	if _, err := io.ReadFull(rd, b); err == io.ErrUnexpectedEOF {
+	if _, err := io.ReadFull(rd, b); err == io.ErrUnexpectedEOF || err == io.EOF {
 		return ord, hdr, lfsb.Errorf(lfsb.ErrorTypeUnprocessable, "EBADHEADER", "invalid database header")
 	} else if err != nil {
 		return ord, hdr, err

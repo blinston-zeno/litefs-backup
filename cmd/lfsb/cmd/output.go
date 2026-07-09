@@ -21,14 +21,37 @@ package cmd
 import (
 	"fmt"
 	"io"
+	"os"
 
 	"github.com/logrusorgru/aurora"
 	"github.com/olekukonko/tablewriter"
+	"golang.org/x/term"
 )
+
+// isTTY reports whether w is a terminal, so callers can decide whether it's
+// safe to emit ANSI escapes.
+func isTTY(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	return term.IsTerminal(int(f.Fd()))
+}
+
+// printTitle writes title to w, bolding it only when w is a TTY. Non-TTY
+// writers (files, pipes, buffers) get the plain string so ANSI escapes don't
+// leak into piped/redirected output (B7).
+func printTitle(w io.Writer, title string) {
+	if isTTY(w) {
+		fmt.Fprintln(w, aurora.Bold(title))
+		return
+	}
+	fmt.Fprintln(w, title)
+}
 
 func Table(w io.Writer, title string, rows [][]string, cols ...string) error {
 	if title != "" {
-		fmt.Fprintln(w, aurora.Bold(title))
+		printTitle(w, title)
 	}
 
 	table := tablewriter.NewWriter(w)
@@ -58,7 +81,7 @@ func Table(w io.Writer, title string, rows [][]string, cols ...string) error {
 
 func VerticalTable(w io.Writer, title string, objects [][]string, cols ...string) error {
 	if title != "" {
-		fmt.Fprintln(w, aurora.Bold(title))
+		printTitle(w, title)
 	}
 
 	table := tablewriter.NewWriter(w)

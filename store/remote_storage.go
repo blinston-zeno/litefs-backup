@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -46,6 +47,50 @@ type StorageClient interface {
 
 	// Iterator returns an iterator over a given database's compaction level.
 	Iterator(ctx context.Context, cluster, db string, level int) (StoragePathIterator, error)
+
+	// PutIfAbsent atomically creates an object at key with the given
+	// contents, succeeding ONLY if no object currently exists there yet
+	// (S3's If-None-Match: "*" conditional-create semantics, also supported
+	// by MinIO). Returns an *lfsb.Error (ErrorTypeConflict, ELEASE) if an
+	// object already exists at key. On success, returns the ETag of the
+	// newly created object, usable as the `etag` argument to a later
+	// PutObjectIfMatch/DeleteObjectIfMatch call.
+	//
+	// key is an arbitrary raw path, NOT a StoragePath: it's used by the
+	// bucket-scoped singleton lease (see lease.go) to coordinate at most one
+	// *Store as the active writer against a shared bucket, entirely outside
+	// the cluster/database/level namespace the other methods on this
+	// interface address.
+	PutIfAbsent(ctx context.Context, key string, data []byte) (etag string, err error)
+
+	// GetObjectWithETag reads the raw bytes of the object at key (an
+	// arbitrary raw path, NOT a StoragePath) along with an opaque ETag
+	// identifying this exact version of its contents. Returns os.ErrNotExist
+	// if key doesn't exist. The ETag is used by CAS (compare-and-swap)
+	// callers -- primarily the bucket-scoped singleton lease -- to detect
+	// whether the object has changed since it was last read.
+	GetObjectWithETag(ctx context.Context, key string) (data []byte, etag string, err error)
+
+	// PutObjectIfMatch conditionally overwrites the object at key (an
+	// arbitrary raw path, NOT a StoragePath), succeeding only if the
+	// object's CURRENT ETag still equals etag (S3's If-Match
+	// conditional-write semantics, also supported by MinIO). Returns an
+	// *lfsb.Error (ErrorTypeConflict, ELEASE) if the ETag no longer
+	// matches -- someone else already wrote a newer version since it was
+	// read. On success, returns the ETag of the newly written object.
+	//
+	// Used to make singleton-lease renewal/takeover a genuine
+	// compare-and-swap instead of a last-writer-wins unconditional
+	// overwrite (see lease.go, G-01).
+	PutObjectIfMatch(ctx context.Context, key string, data []byte, etag string) (newETag string, err error)
+
+	// DeleteObjectIfMatch conditionally removes the object at key (an
+	// arbitrary raw path, NOT a StoragePath). It is a no-op (nil error) if
+	// the object is already gone OR its current ETag no longer equals
+	// etag -- both cases mean there is nothing of "ours" left to remove.
+	// Used to release the singleton lease on Close without clobbering a
+	// peer that has since taken it over (see lease.go, G-13).
+	DeleteObjectIfMatch(ctx context.Context, key string, etag string) error
 }
 
 // CalcSnapshotPlan returns a list of storage paths to create a snapshot at the given TXID.
@@ -88,6 +133,17 @@ func CalcSnapshotPlan(ctx context.Context, client StorageClient, cluster, databa
 	// target TXID. This shouldn't happen under normal circumstances. Only if
 	// lower level LTX files are removed before a snapshot has occurred.
 	if len(paths) == 0 {
+		return nil, lfsb.ErrTxNotAvailable
+	}
+
+	// Return an error if the assembled plan doesn't land exactly on the
+	// requested TXID. Every remote level's files only carry their own
+	// compaction boundaries, so if none of them end exactly at txID, the
+	// plan above silently lands on the nearest earlier boundary instead.
+	// Restoring to that earlier state and reporting success would silently
+	// hand back stale data for the requested TXID, so surface ENOTXID
+	// instead of an inexact snapshot.
+	if paths.MaxTXID() != txID {
 		return nil, lfsb.ErrTxNotAvailable
 	}
 
@@ -156,7 +212,15 @@ func NewCompactorFromPaths(ctx context.Context, client StorageClient, paths []St
 
 	for _, path := range paths {
 		f, err := client.OpenFile(ctx, path)
-		if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			// The plan was computed from a listing that is now stale: the
+			// file was removed (e.g. by retention, or superseded by a
+			// racing compaction) between planning and opening. This is a
+			// benign, retryable race -- surface a typed conflict rather
+			// than letting the raw fmt.Errorf-wrapped os.ErrNotExist fall
+			// through to an opaque EINTERNAL/500.
+			return nil, close, fmt.Errorf("open storage file (%s): %w", path, lfsb.ErrSnapshotSourceVanished)
+		} else if err != nil {
 			return nil, close, fmt.Errorf("open storage file (%s): %w", path, err)
 		}
 		rdrs = append(rdrs, f)

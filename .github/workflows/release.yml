@@ -1,0 +1,143 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Never cancel a release mid-upload.
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  binaries:
+    name: Static binaries linux/${{ matrix.arch }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write  # release-asset upload
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            cc: gcc
+          - arch: arm64
+            cc: aarch64-linux-gnu-gcc
+    env:
+      GOOS: linux
+      GOARCH: ${{ matrix.arch }}
+      CC: ${{ matrix.cc }}
+      CGO_ENABLED: "1"
+      VERSION: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Install cross-compiler
+        if: matrix.arch == 'arm64'
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Build static binaries (CGO, mattn/go-sqlite3)
+        # -tags osusergo,netgo + -extldflags -static: same recipe litefs itself
+        # uses to ship a fully static glibc binary against the same sqlite
+        # driver (see litefs/.github/workflows/release.yml).
+        #
+        # The release-asset archive name is deliberately version-free
+        # (lfsb-linux-<arch>.tar.gz): README's install one-liner resolves it
+        # via .../releases/latest/download/<name>, which only works for a
+        # name that is stable across releases. The version is still baked
+        # into the binaries themselves via -X main.Version.
+        run: |
+          rm -rf dist && mkdir -p dist
+          LDFLAGS="-s -w -extldflags '-static' -X 'main.Version=${VERSION}'"
+          go build -ldflags "$LDFLAGS" -tags osusergo,netgo -o dist/lfsb-server ./cmd/lfsb-server
+          go build -ldflags "$LDFLAGS" -tags osusergo,netgo -o dist/lfsb        ./cmd/lfsb
+          file dist/lfsb-server dist/lfsb
+          (cd dist && tar -czvf "lfsb-linux-${GOARCH}.tar.gz" lfsb-server lfsb)
+
+      - name: Assert fully static (no dynamic deps to break on the target OS)
+        run: |
+          for b in dist/lfsb-server dist/lfsb; do
+            if ldd "$b" 2>&1 | grep -qv 'not a dynamic executable'; then
+              echo "$b is dynamically linked:"; ldd "$b" || true; exit 1
+            fi
+          done
+
+      - uses: docker/setup-qemu-action@v3
+        if: matrix.arch == 'arm64'
+
+      - name: Smoke test in debian:bookworm-slim (deploy OS/arch)
+        run: |
+          docker run --rm --platform "linux/${GOARCH}" \
+            -v "$PWD/dist:/dist:ro" debian:bookworm-slim /bin/sh -ec '
+              /dist/lfsb --help >/dev/null
+              /dist/lfsb-server 2>&1 | grep -qi "LFSB_DATA_PATH" '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          # Workflow-artifact name may include the version for uniqueness
+          # across runs; this is unrelated to the release-asset filename
+          # attached below.
+          name: lfsb-${{ env.VERSION }}-linux-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+      - name: Attach to GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/lfsb-linux-${{ matrix.arch }}.tar.gz
+
+  docker:
+    name: Multi-arch Docker image (GHCR)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        if: github.ref_type == 'tag'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=sha,format=long
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          # Only push on an actual tag push: GHCR login (above) is also
+          # tag-gated, so a workflow_dispatch run has no credentials and
+          # must stay build-only or this step 403s.
+          push: ${{ github.ref_type == 'tag' }}
+          platforms: linux/amd64,linux/arm64
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: LFSB_VERSION=${{ env.VERSION }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

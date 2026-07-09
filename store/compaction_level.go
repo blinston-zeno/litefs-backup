@@ -36,6 +36,31 @@ func (a CompactionLevels) Validate() error {
 			return fmt.Errorf("interval required for level %d", lvl.Level)
 		}
 	}
+
+	// Each remote compaction level's Retention must safely exceed the next
+	// level's Interval (see the CompactionLevel.Retention doc). Otherwise
+	// EnforceRemoteRetention can delete a level's files before the next
+	// level has had a chance to compact them, silently undercutting that
+	// next level's restore granularity (D6b).
+	//
+	// Level 0 (the local sqlite db) is exempt: its Retention only governs
+	// EnforceL0Retention, which prunes local txns/pages that are already
+	// confirmed durable in remote storage (gated on maxTXID), so it can't
+	// undercut a remote level's restore granularity the way L1+ can. A
+	// Retention of zero on a remote level is an explicit opt-out (used in
+	// tests to disable retention enforcement for that level) and is exempt
+	// from this check too.
+	for i, lvl := range a {
+		if i == 0 || i == a.MaxLevel() || lvl.Retention == 0 {
+			continue
+		}
+		next := a[i+1]
+		if lvl.Retention <= next.Interval {
+			return fmt.Errorf("compaction level %d retention (%s) must exceed level %d interval (%s), with a safety margin, or level %d files may be deleted before they are compacted into level %d",
+				lvl.Level, lvl.Retention, next.Level, next.Interval, lvl.Level, next.Level)
+		}
+	}
+
 	return nil
 }
 
@@ -81,8 +106,11 @@ type CompactionLevel struct {
 	// The frequency that the level is compacted from the previous level.
 	Interval time.Duration
 
-	// The duration that files in this level are stored. This should be
-	// set higher than the interval of level-1, with some safety margin.
+	// The duration that files in this level are stored. This must be set
+	// higher than the next level's Interval, with some safety margin
+	// (enforced by CompactionLevels.Validate): otherwise this level's files
+	// can be deleted by retention before the next level has compacted them,
+	// silently undercutting that next level's restore granularity.
 	Retention time.Duration
 }
 

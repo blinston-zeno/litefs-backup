@@ -14,6 +14,20 @@ import (
 
 func GenerateDBIfNotExists(tb testing.TB, path string, size int64) {
 	tb.Helper()
+	generateDBIfNotExists(tb, path, size, 0)
+}
+
+// GenerateDBWithPageSizeIfNotExists is GenerateDBIfNotExists but forces the
+// generated database to use the given SQLite page size (applied via `PRAGMA
+// page_size` + `VACUUM` before any tables are created). Used for exercising
+// lock-page arithmetic at page sizes other than the default 4096.
+func GenerateDBWithPageSizeIfNotExists(tb testing.TB, path string, pageSize int, size int64) {
+	tb.Helper()
+	generateDBIfNotExists(tb, path, size, pageSize)
+}
+
+func generateDBIfNotExists(tb testing.TB, path string, size int64, pageSize int) {
+	tb.Helper()
 	rnd := rand.New(rand.NewSource(0))
 
 	const rowsPerTx = 10000
@@ -44,6 +58,15 @@ func GenerateDBIfNotExists(tb testing.TB, path string, size int64) {
 		tb.Fatal(err)
 	}
 	defer func() { _ = db.Close() }()
+
+	if pageSize > 0 {
+		if _, err := db.Exec(fmt.Sprintf(`PRAGMA page_size = %d`, pageSize)); err != nil {
+			tb.Fatalf("set page size: %s", err)
+		}
+		if _, err := db.Exec(`VACUUM`); err != nil {
+			tb.Fatalf("vacuum: %s", err)
+		}
+	}
 
 	if _, err := db.Exec(`CREATE TABLE t (x)`); err != nil {
 		tb.Fatalf("create table: %s", err)

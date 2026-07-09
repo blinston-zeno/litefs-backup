@@ -74,6 +74,15 @@ const (
 	ENOCLUSTER         = "ENOCLUSTER"
 	ENOCOMPACTION      = "ENOCOMPACTION"
 	EPARTIALCOMPACTION = "EPARTIALCOMPACTION"
+	EAUTHREQUIRED      = "EAUTHREQUIRED"
+	EBADTOKEN          = "EBADTOKEN"
+
+	// ELEASE is returned when an operation against shared remote storage
+	// (a conditional-create used to coordinate the bucket-scoped singleton
+	// lease, or a compaction/retention write gated on holding it) cannot
+	// proceed because another Store already holds -- or this Store no
+	// longer holds -- that lease. See store/lease.go.
+	ELEASE = "ELEASE"
 )
 
 var (
@@ -99,7 +108,24 @@ var (
 
 	ErrTimestampNotAvailable = Errorf(ErrorTypeNotFound, "ENOTIMESTAMP", "timestamp not available")
 
+	// ErrSnapshotSourceVanished is returned when a file selected by a
+	// snapshot/compaction plan disappears (e.g. deleted by retention)
+	// before it can be opened. This is a benign race between planning and
+	// reading the plan's files; the caller should retry the operation
+	// against a freshly-computed plan, so it is typed as a conflict (like a
+	// position mismatch) rather than an opaque internal error.
+	ErrSnapshotSourceVanished = Errorf(ErrorTypeConflict, "ESNAPSHOTRACE", "snapshot source file no longer available; retry")
+
 	ErrPageSizeMismatch = Errorf(ErrorTypeUnprocessable, "EBADHEADER", "page size mismatch")
+
+	// ErrAuthTokenRequired is returned when shared-secret authentication is
+	// enabled (Config.AuthTokens non-empty) but the request's Authorization
+	// header did not include a token (i.e. "cluster <name>" with no third
+	// part).
+	ErrAuthTokenRequired = Errorf(ErrorTypeAuth, EAUTHREQUIRED, "authentication required: token missing from authorization header")
+	// ErrAuthTokenInvalid is returned when a token was supplied but does not
+	// match any of the server's configured tokens.
+	ErrAuthTokenInvalid = Errorf(ErrorTypeAuth, EBADTOKEN, "authentication failed: invalid token")
 )
 
 // IsApplicationError returns true if err is an lfsc.Error or ltx.PositionMismatchError.

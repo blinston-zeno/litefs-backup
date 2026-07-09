@@ -25,7 +25,14 @@ this command will only show the earliest and latest restore points. Use
 
 		var rows [][]string
 		for _, p := range info.RestorablePaths {
-			rows = append(rows, []string{p.Timestamp.String(), p.MaxTXID, p.PostApplyChecksum})
+			// B1: Timestamp is a *time.Time (omitempty) and may be nil when
+			// the server has no maxTimestamp for this restorable path (e.g.
+			// no compaction has happened yet).
+			var ts string
+			if p.Timestamp != nil {
+				ts = p.Timestamp.String()
+			}
+			rows = append(rows, []string{ts, p.MaxTXID, p.PostApplyChecksum})
 		}
 
 		Table(os.Stdout, info.Name, rows, "timestamp", "txid", "post-apply checksum")

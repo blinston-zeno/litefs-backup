@@ -75,6 +75,31 @@ func findTxnByMinTXID(ctx context.Context, tx DBTX, dbID int, minTXID ltx.TXID) 
 	return findTxnByTXIDRange(ctx, tx, dbID, minTXID, maxTXID)
 }
 
+// findFirstTxn returns the earliest (lowest MinTXID) locally known txn for a
+// database. Used to detect a fresh/reseeded local lineage whose starting
+// boundary may not line up with what remote storage last considered durable
+// (see D5 in compactDBToL1).
+func findFirstTxn(ctx context.Context, tx DBTX, dbID int) (*Txn, error) {
+	var minTXID, maxTXID ltx.TXID
+	if err := tx.QueryRowContext(ctx, `
+		SELECT min_txid, max_txid
+		FROM txns
+		WHERE db_id = ?
+		ORDER BY min_txid
+		LIMIT 1
+	`,
+		dbID,
+	).Scan(
+		&minTXID, &maxTXID,
+	); err == sql.ErrNoRows {
+		return nil, lfsb.ErrTxNotAvailable
+	} else if err != nil {
+		return nil, err
+	}
+
+	return findTxnByTXIDRange(ctx, tx, dbID, minTXID, maxTXID)
+}
+
 func findTxnByTXIDRange(ctx context.Context, tx DBTX, dbID int, minTXID, maxTXID ltx.TXID) (*Txn, error) {
 	txn := Txn{DBID: dbID}
 
@@ -132,14 +157,25 @@ func findMaxTxnBeforeTimestamp(ctx context.Context, tx *sql.Tx, dbID int, timest
 func createTxn(ctx context.Context, tx DBTX, txn *Txn) error {
 	// Ensure there are no txns that overlap with the TXID range.
 	// This shouldn't happen but we should double check.
+	//
+	// J4-OverlapMiddle: besides catching an existing row whose own min_txid
+	// or max_txid falls inside the new [min,max] window (the two BETWEEN
+	// clauses), we also need to catch a new range that is strictly
+	// contained inside an existing wider range (e.g. new [7,8] inside
+	// existing [5,10]) -- that case touches neither of the existing row's
+	// own boundaries, so the BETWEEN clauses alone miss it.
 	var overlappingN int
 	if err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(*)
 		FROM txns
 		WHERE db_id = ?
-		  AND (min_txid BETWEEN ? AND ? OR max_txid BETWEEN ? AND ?)
+		  AND (
+		    min_txid BETWEEN ? AND ?
+		    OR max_txid BETWEEN ? AND ?
+		    OR (min_txid <= ? AND max_txid >= ?)
+		  )
 	`,
-		txn.DBID, txn.MinTXID, txn.MaxTXID, txn.MinTXID, txn.MaxTXID,
+		txn.DBID, txn.MinTXID, txn.MaxTXID, txn.MinTXID, txn.MaxTXID, txn.MinTXID, txn.MaxTXID,
 	).Scan(
 		&overlappingN,
 	); err != nil {

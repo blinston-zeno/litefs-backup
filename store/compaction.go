@@ -146,19 +146,32 @@ func (s *Store) CompactDBToLevel(ctx context.Context, tx *sql.Tx, cluster, datab
 		return StoragePath{}, lfsb.ErrCompactionLevelTooHigh
 	}
 
+	// D4/D6: refuse to publish a compaction (or, as its side effect, prune
+	// retention-eligible files) to the shared remote bucket unless we
+	// currently hold its singleton lease -- see checkLease. The returned
+	// token fences the actual remote writes below (G-03): each one
+	// re-verifies the lease immediately before mutating remote storage, so
+	// a lease lost mid-compaction aborts the write instead of completing
+	// unguarded.
+	token, err := s.checkLease(ctx)
+	if err != nil {
+		return StoragePath{}, err
+	}
+
 	switch dstLevel {
 	case 1:
-		return s.compactDBToL1(ctx, tx, cluster, database)
+		return s.compactDBToL1(ctx, tx, cluster, database, token)
 	case lfsb.CompactionLevelSnapshot:
-		return s.compactDBToSnapshot(ctx, cluster, database)
+		return s.compactDBToSnapshot(ctx, tx, cluster, database, token)
 	default:
-		return s.compactDBToLevel(ctx, tx, cluster, database, dstLevel)
+		return s.compactDBToLevel(ctx, tx, cluster, database, dstLevel, token)
 	}
 }
 
 // compactDBToL1 compacts from the L0 sqlite database into L1 in remote storage
-// and cleans up the sqlite db state (hwm and page retention).
-func (s *Store) compactDBToL1(ctx context.Context, tx *sql.Tx, cluster, database string) (StoragePath, error) {
+// and cleans up the sqlite db state (hwm and page retention). token is the
+// bucket-lease fencing token from the caller's checkLease (see G-03).
+func (s *Store) compactDBToL1(ctx context.Context, tx *sql.Tx, cluster, database string, token string) (StoragePath, error) {
 	logger := s.dbLogger(cluster, database).With(
 		slog.Group("level", slog.Int("src", 0), slog.Int("dst", 1)))
 
@@ -170,12 +183,48 @@ func (s *Store) compactDBToL1(ctx context.Context, tx *sql.Tx, cluster, database
 	defer func() { _ = os.Remove(tempFile.Name()) }()
 	defer func() { _ = tempFile.Close() }()
 
+	db, err := findDBByName(ctx, tx, cluster, database)
+	if err != nil {
+		return StoragePath{}, err
+	}
+
 	// Determine the starting TXID based on the highest TXID in the level.
 	_, prevMaxTXID, err := StorageTXIDRange(ctx, s.RemoteClient, cluster, database, 1)
 	if err != nil {
 		return StoragePath{}, fmt.Errorf("level max transaction id: %w", err)
 	}
 	minTXID := prevMaxTXID + 1
+
+	// D5: a fresh local instance (e.g. bootstrapped from a snapshot after a
+	// failover/restart on an already-used bucket) starts its own lineage at
+	// whatever TXID its earliest local txn begins at, which can straddle
+	// TXIDs that L1 already considered durable from a previous incarnation
+	// of the primary. When that happens, minTXID (derived from the stale
+	// remote L1 high-water mark) falls INSIDE that local txn's range instead
+	// of lining up on one of its boundaries, so no local txn ever starts
+	// exactly at minTXID and findTxnByMinTXID fails forever: L1 can never
+	// advance even though new writes keep landing locally (livelock).
+	//
+	// Reseed by realigning to our own lineage's boundary and superseding
+	// whatever was in L1 under that range -- since our earliest local txn's
+	// range fully covers (and extends past) it, it's the same lineage,
+	// just a strict superset.
+	var staleL1Paths []StoragePath
+	firstTxn, err := findFirstTxn(ctx, tx, db.ID)
+	if err != nil {
+		return StoragePath{}, fmt.Errorf("find first local txn: %w", err)
+	}
+	if firstTxn.MinTXID < minTXID && minTXID <= firstTxn.MaxTXID {
+		logger.Info("reseeding L1 compaction floor to local lineage boundary",
+			slog.String("stale_min_txid", minTXID.String()),
+			slog.String("reseed_min_txid", firstTxn.MinTXID.String()))
+
+		minTXID = firstTxn.MinTXID
+
+		if staleL1Paths, err = FindStoragePaths(ctx, s.RemoteClient, cluster, database, 1, nil); err != nil {
+			return StoragePath{}, fmt.Errorf("find stale level 1 paths: %w", err)
+		}
+	}
 
 	header, trailer, err := s.WriteLTXPageRangeFrom(ctx, cluster, database, minTXID, tempFile)
 	if err != nil {
@@ -196,13 +245,32 @@ func (s *Store) compactDBToL1(ctx context.Context, tx *sql.Tx, cluster, database
 	}
 	if _, err := tempFile.Seek(0, io.SeekStart); err != nil {
 		return StoragePath{}, err
-	} else if err := s.RemoteClient.WriteFile(ctx, outPath, tempFile); err != nil {
+	}
+	// G-03: re-verify the lease immediately before the actual remote write
+	// rather than relying solely on the checkLease done at dispatch time,
+	// which can be seconds stale by the time WriteLTXPageRangeFrom finishes.
+	if err := s.checkLeaseFence(ctx, token); err != nil {
+		return StoragePath{}, err
+	}
+	if err := s.RemoteClient.WriteFile(ctx, outPath, tempFile); err != nil {
 		return StoragePath{}, fmt.Errorf("write storage file: %w", err)
 	}
 
-	db, err := findDBByName(ctx, tx, cluster, database)
-	if err != nil {
-		return StoragePath{}, err
+	// Now that the reseeded file is safely durable, remove the stale files
+	// it supersedes so L1 stays gap-free and non-overlapping. D5/G-04: a
+	// crash or S3 failure between the WriteFile above and this DeleteFiles
+	// leaves BOTH the reseeded superset file and the stale files it was
+	// meant to supersede present as overlapping L1 ranges -- nothing on this
+	// path retries the cleanup (the reseed condition below no longer holds
+	// once the superset file exists), so compactDBToLevel defensively
+	// reconciles any such overlap before its own L1->L2 selection.
+	if len(staleL1Paths) > 0 {
+		if err := s.checkLeaseFence(ctx, token); err != nil {
+			return StoragePath{}, err
+		}
+		if err := s.RemoteClient.DeleteFiles(ctx, staleL1Paths); err != nil {
+			return StoragePath{}, fmt.Errorf("delete superseded level 1 files: %w", err)
+		}
 	}
 
 	if retention := s.Levels[0].Retention; retention > 0 {
@@ -212,8 +280,10 @@ func (s *Store) compactDBToL1(ctx context.Context, tx *sql.Tx, cluster, database
 	}
 
 	// Request next level compaction.
-	if err := requestCompaction(ctx, tx, db.ID, 2, rand.Int()); err != nil {
-		return StoragePath{}, fmt.Errorf("request next level compaction: %w", err)
+	if nextLevel := s.Levels.NextLevel(1); nextLevel != -1 {
+		if err := requestCompaction(ctx, tx, db.ID, nextLevel, rand.Int()); err != nil {
+			return StoragePath{}, fmt.Errorf("request next level compaction: %w", err)
+		}
 	}
 
 	if err := increaseHWM(ctx, tx, db.ID, maxTXID); err != nil {
@@ -223,8 +293,9 @@ func (s *Store) compactDBToL1(ctx context.Context, tx *sql.Tx, cluster, database
 	return outPath, nil
 }
 
-// compactDBToLevel handles any compactions sourced from L1 or higher.
-func (s *Store) compactDBToLevel(ctx context.Context, tx *sql.Tx, cluster, database string, dstLevel int) (StoragePath, error) {
+// compactDBToLevel handles any compactions sourced from L1 or higher. token
+// is the bucket-lease fencing token from the caller's checkLease (see G-03).
+func (s *Store) compactDBToLevel(ctx context.Context, tx *sql.Tx, cluster, database string, dstLevel int, token string) (StoragePath, error) {
 	if dstLevel < 2 {
 		return StoragePath{}, fmt.Errorf("invalid destination level")
 	}
@@ -237,6 +308,16 @@ func (s *Store) compactDBToLevel(ctx context.Context, tx *sql.Tx, cluster, datab
 			slog.Int("dst", dstLevel),
 		),
 	)
+
+	// G-04: reconcile any overlapping files left behind at srcLevel by a
+	// crash between compactDBToL1's reseed WriteFile and its stale-file
+	// DeleteFiles (D5) before reading its high-water mark or selecting
+	// compaction inputs -- ltx.NewCompactor requires a non-overlapping,
+	// ordered input set. A no-op in the overwhelmingly common non-crash
+	// case (one extra listing call).
+	if err := s.reconcileOverlappingLevel(ctx, cluster, database, srcLevel, token); err != nil {
+		return StoragePath{}, fmt.Errorf("reconcile overlapping level %d: %w", srcLevel, err)
+	}
 
 	// Determine the starting TXID based on the highest TXID in the level.
 	_, prevMaxTXID, err := StorageTXIDRange(ctx, s.RemoteClient, cluster, database, dstLevel)
@@ -328,6 +409,9 @@ func (s *Store) compactDBToLevel(ctx context.Context, tx *sql.Tx, cluster, datab
 
 	// Attach metadata before writing to storage.
 	outPath.Metadata = NewStorageMetadataFromLTX(c.Header(), c.Trailer())
+	if err := s.checkLeaseFence(ctx, token); err != nil { // G-03
+		return StoragePath{}, err
+	}
 	if err := s.RemoteClient.WriteFile(ctx, outPath, tempFile); err != nil {
 		return StoragePath{}, fmt.Errorf("write storage file: %w", err)
 	}
@@ -369,8 +453,9 @@ func (s *Store) compactDBToLevel(ctx context.Context, tx *sql.Tx, cluster, datab
 
 // compactDBToSnapshot generates a snapshot LTX file which goes from TXID 1 to
 // the current TXID. Returns the path of the newly compacted storage path.
-// Returns ENOCOMPACTION if no compaction occurred.
-func (s *Store) compactDBToSnapshot(ctx context.Context, cluster, database string) (StoragePath, error) {
+// Returns ENOCOMPACTION if no compaction occurred. token is the bucket-lease
+// fencing token from the caller's checkLease (see G-03).
+func (s *Store) compactDBToSnapshot(ctx context.Context, tx *sql.Tx, cluster, database string, token string) (StoragePath, error) {
 	logger := s.dbLogger(cluster, database)
 
 	// Determine max TXID of the highest non-snapshot level.
@@ -389,6 +474,21 @@ func (s *Store) compactDBToSnapshot(ctx context.Context, cluster, database strin
 		return StoragePath{}, fmt.Errorf("find snapshot storage paths: %w", err)
 	} else if len(paths) > 0 && paths[len(paths)-1].MaxTXID == maxPath.MaxTXID {
 		logger.Debug("no new data, skipping snaphot", slog.String("txid", maxTXID.String()))
+
+		// We're caught up (no new data landed on the highest non-snapshot
+		// level since the last snapshot), so it's now safe to prune anything
+		// that snapshot already covers: the highest non-snapshot level's own
+		// retention (DEF-2/F-05) and any old snapshots past SnapshotRetention.
+		// We wait for this idle/no-op pass (rather than enforcing right after
+		// writing a fresh snapshot) so we never prune source data in the same
+		// cycle it was just folded into a snapshot.
+		if err := s.EnforceRemoteRetention(ctx, cluster, database, s.Levels.MaxLevel(), maxTXID); err != nil {
+			return StoragePath{}, fmt.Errorf("enforce retention (L%d): %w", s.Levels.MaxLevel(), err)
+		}
+		if err := s.EnforceRemoteRetention(ctx, cluster, database, lfsb.CompactionLevelSnapshot, maxTXID); err != nil {
+			return StoragePath{}, fmt.Errorf("enforce snapshot retention: %w", err)
+		}
+
 		return StoragePath{}, lfsb.Errorf(lfsb.ErrorTypeNotFound, lfsb.ENOCOMPACTION, "no compaction") // no new data, skip compaction
 	}
 
@@ -452,6 +552,9 @@ func (s *Store) compactDBToSnapshot(ctx context.Context, cluster, database strin
 	if _, err := tempFile.Seek(0, io.SeekStart); err != nil {
 		return StoragePath{}, err
 	}
+	if err := s.checkLeaseFence(ctx, token); err != nil { // G-03
+		return StoragePath{}, err
+	}
 	if err := s.RemoteClient.WriteFile(ctx, outPath, tempFile); err != nil {
 		return StoragePath{}, fmt.Errorf("write storage file: %w", err)
 	}
@@ -464,5 +567,79 @@ func (s *Store) compactDBToSnapshot(ctx context.Context, cluster, database strin
 		slog.Duration("elapsed", time.Since(t)),
 	)
 
+	// If this snapshot superseded an earlier one, schedule a follow-up
+	// snapshot-level pass: once no further data has landed on the highest
+	// non-snapshot level by that pass, it will prune the level-3 files and
+	// old snapshots this one just made redundant (see the retention
+	// enforcement in the "no new data" branch above). We defer enforcement by
+	// one pass rather than doing it here so we never delete a source file in
+	// the same cycle it was folded into a snapshot. Skip this for a brand
+	// new database's first-ever snapshot: there is nothing yet to retire, and
+	// requesting one here would leave the level-9 request queue permanently
+	// non-empty for idle databases.
+	if len(paths) > 0 {
+		db, err := findDBByName(ctx, tx, cluster, database)
+		if err != nil {
+			return StoragePath{}, err
+		}
+		if err := requestCompaction(ctx, tx, db.ID, lfsb.CompactionLevelSnapshot, rand.Int()); err != nil {
+			return StoragePath{}, fmt.Errorf("request retention follow-up: %w", err)
+		}
+	}
+
 	return outPath, nil
+}
+
+// reconcileOverlappingLevel (G-04) deletes any file at level that is fully
+// contained within a wider sibling's TXID range. Ordinary compaction only
+// ever appends non-overlapping, contiguous files to a level, so the only way
+// this can happen is a crash/S3 failure between compactDBToL1's reseed
+// WriteFile and its stale-file cleanup DeleteFiles (D5) -- nothing else on
+// that path retries the cleanup once the reseed file exists, so without this
+// defensive pass the overlap would persist forever and wedge (or silently
+// corrupt) every future compaction sourced from this level.
+func (s *Store) reconcileOverlappingLevel(ctx context.Context, cluster, database string, level int, token string) error {
+	paths, err := FindStoragePaths(ctx, s.RemoteClient, cluster, database, level, nil)
+	if err != nil {
+		return fmt.Errorf("find storage paths: %w", err)
+	}
+
+	stale := containedStoragePaths(paths)
+	if len(stale) == 0 {
+		return nil
+	}
+
+	if err := s.checkLeaseFence(ctx, token); err != nil {
+		return err
+	}
+
+	slog.Warn("reconciling overlapping storage files left by a crash-interrupted reseed (D5/G-04)",
+		slog.String("cluster", cluster),
+		slog.String("db", database),
+		slog.Int("level", level),
+		slog.Int("n", len(stale)))
+
+	if err := s.RemoteClient.DeleteFiles(ctx, stale); err != nil {
+		return fmt.Errorf("delete superseded files: %w", err)
+	}
+	return nil
+}
+
+// containedStoragePaths returns every path in paths that is fully contained
+// within another (wider) path's [MinTXID, MaxTXID] range, i.e. every stale
+// sibling a reseed's superset file supersedes.
+func containedStoragePaths(paths []StoragePath) []StoragePath {
+	var stale []StoragePath
+	for i, p := range paths {
+		for j, q := range paths {
+			if i == j {
+				continue
+			}
+			if q.MinTXID <= p.MinTXID && p.MaxTXID <= q.MaxTXID {
+				stale = append(stale, p)
+				break
+			}
+		}
+	}
+	return stale
 }

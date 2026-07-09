@@ -37,20 +37,6 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
 
-    services:
-      # bitnami/minio (not the official minio/minio image) because it starts
-      # the server from env vars alone — no CMD override available via the
-      # GitHub Actions `services:` schema — and supports MINIO_DEFAULT_BUCKETS
-      # to pre-create the integration-test bucket at boot.
-      minio:
-        image: bitnami/minio:latest
-        ports:
-          - 9000:9000
-        env:
-          MINIO_ROOT_USER: minioadmin
-          MINIO_ROOT_PASSWORD: minioadmin
-          MINIO_DEFAULT_BUCKETS: lfsb-integration-test
-
     env:
       CGO_ENABLED: "1"
 
@@ -69,14 +55,25 @@ jobs:
           ldd --version | head -1
           go env GOARCH CGO_ENABLED
 
-      - name: Wait for MinIO
+      - name: Start MinIO (S3) and create the integration bucket
+        # Started via `docker run` rather than a GitHub Actions `services:`
+        # container: `services:` cannot override the container command, and the
+        # official minio image needs `server /data`. (This replaces the former
+        # bitnami/minio image, whose `latest` tag was deprecated/removed.) The
+        # bucket is pre-created with a one-shot mc using MC_HOST_<alias>.
         run: |
+          docker run -d --name minio -p 9000:9000 \
+            -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
+            minio/minio:latest server /data
+          ok=""
           for i in $(seq 1 30); do
-            curl -sf http://localhost:9000/minio/health/live && exit 0
+            if curl -sf http://localhost:9000/minio/health/live; then ok=1; break; fi
             echo "waiting for minio... ($i/30)"; sleep 2
           done
-          echo "MinIO did not become healthy in time" >&2
-          exit 1
+          if [ -z "$ok" ]; then echo "MinIO did not become healthy in time" >&2; docker logs minio || true; exit 1; fi
+          docker run --rm --network host \
+            -e MC_HOST_local=http://minioadmin:minioadmin@localhost:9000 \
+            minio/mc:latest mb --ignore-existing local/lfsb-integration-test
 
       - name: go vet
         run: go vet ./...
